@@ -24,6 +24,7 @@ import {
 import Terms from "../paste/Terms";
 import Privacy from "../paste/Privacy";
 import ApiEncryption from "../paste/ApiEncryption";
+import { MAX_PASTE_BYTES } from "@/lib/limits";
 import Changelog, {
   hasUnreadChangelog,
   markChangelogRead,
@@ -63,7 +64,7 @@ const MainLayout = ({
   canDelete = false,
   onDelete = () => {},
   byteCount = 0,
-  maxBytes = 125000,
+  maxBytes = MAX_PASTE_BYTES,
   isOverLimit = false,
   showByteCounter = false,
   headerExtra,
@@ -138,7 +139,7 @@ const MainLayout = ({
 
   return (
     // Title bar
-    <div className="flex h-screen overflow-hidden flex-col">
+    <div className="flex h-dvh overflow-hidden flex-col">
       <header className="sticky top-0 z-50 border-b bg-[#0d0e11]">
         <div className="flex min-h-[35px] flex-col sm:flex-row sm:items-center sm:justify-between px-2 -mt-1 py-1 sm:py-0 sm:mt-0 gap-y-1">
           <div className="flex items-center justify-between sm:justify-start gap-2 w-full sm:w-auto">

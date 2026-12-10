@@ -6,6 +6,14 @@ import { z } from "zod";
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:3000/v1";
 
+/** Paste and workspace IDs are 6-16 ASCII alphanumerics (mirrors the server). */
+const ID_PATTERN = /^[A-Za-z0-9]{6,16}$/;
+
+/** IDs come from the address bar; never splice anything else into API paths. */
+export function isValidId(id: string): boolean {
+  return ID_PATTERN.test(id);
+}
+
 // Zod schemas for validation
 const PasteSchema = z.object({
   id: z.string().min(1),
@@ -167,13 +175,16 @@ export async function createPaste(
 
 
 export async function getPaste(id: string, key: string, version: 1 | 2 = 1): Promise<Paste> {
+  if (!isValidId(id)) {
+    throw new PasteError("Paste not found", "NOT_FOUND");
+  }
+
   // Validate inputs
   const validatedInputs = z
     .object({
-      id: z.string().min(1, "Paste ID is required"),
       key: z.string().min(10, "Decryption key is too short"),
     })
-    .safeParse({ id, key });
+    .safeParse({ key });
 
   if (!validatedInputs.success) {
     throw new PasteError("Invalid key format", "INVALID_KEY");
@@ -227,7 +238,7 @@ export async function updatePaste(
   // Validate inputs
   const validatedData = z
     .object({
-      id: z.string().min(6),
+      id: z.string().regex(ID_PATTERN),
       data: z.string().min(1),
       language: z.string().default("plaintext"),
       encryptionKey: z.string().min(10),
@@ -274,7 +285,7 @@ export async function deletePaste(
   // Validate inputs
   const validatedData = z
     .object({
-      id: z.string().min(6),
+      id: z.string().regex(ID_PATTERN),
       editKey: z.string().min(1),
     })
     .safeParse({ id, editKey });

@@ -228,6 +228,17 @@
   font-size: 0.9em;
 }
 
+/* Narrow screens: wide tables scroll inside themselves instead of
+   stretching the page past the viewport. */
+@media (max-width: 767px) {
+  .markdown-body table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+}
+
 .markdown-body thead th {
   font-weight: 600;
   color: #f0f0f0;
