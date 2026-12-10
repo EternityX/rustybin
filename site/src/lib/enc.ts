@@ -1,3 +1,16 @@
+/**
+ * Base64-encode bytes in chunks. Spreading a large array into
+ * String.fromCharCode exceeds the engine's argument limit.
+ */
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
 export async function generateEncryptionKey(): Promise<string> {
   const key = await window.crypto.subtle.generateKey(
     {
@@ -9,7 +22,7 @@ export async function generateEncryptionKey(): Promise<string> {
   );
 
   const exportedKey = await window.crypto.subtle.exportKey("raw", key);
-  return btoa(String.fromCharCode(...new Uint8Array(exportedKey)));
+  return bytesToBase64(new Uint8Array(exportedKey));
 }
 
 async function importKey(key: string): Promise<CryptoKey> {
@@ -53,7 +66,7 @@ export async function encryptData(
   result.set(new Uint8Array(encryptedBuffer), iv.length);
 
   // Convert to base64
-  return btoa(String.fromCharCode(...result));
+  return bytesToBase64(result);
 }
 
 // ML-KEM-1024 constants
@@ -75,7 +88,7 @@ export async function generateQuantumEncryptionKey(): Promise<QuantumKeyPair> {
   const [encapsulationKey, decapsulationKey] = await kem.generateKeyPair();
   return {
     encapsulationKey,
-    decapsulationKey: btoa(String.fromCharCode(...decapsulationKey)),
+    decapsulationKey: bytesToBase64(decapsulationKey),
   };
 }
 
@@ -105,7 +118,7 @@ export async function quantumEncryptData(
   combined.set(iv, KEM_CT_BYTES);
   combined.set(new Uint8Array(aesCiphertext), KEM_CT_BYTES + iv.length);
 
-  return { encryptedData: btoa(String.fromCharCode(...combined)) };
+  return { encryptedData: bytesToBase64(combined) };
 }
 
 export async function quantumDecryptData(

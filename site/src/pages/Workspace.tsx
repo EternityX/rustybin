@@ -500,7 +500,7 @@ export default function Workspace() {
         onReorderFiles={handleReorderFiles}
       />
 
-      <SidebarInset>
+      <SidebarInset className="min-w-0">
         {/* Top bar */}
         <header className="sticky top-0 z-50 border-b bg-[#0d0e11]">
           {/* Primary row: trigger, logo, filename, actions */}
@@ -735,12 +735,12 @@ export default function Workspace() {
           {selectedFile ? (
             // Read-only markdown view
             isMarkdown && !isEditable && markdownView ? (
-              <div className="flex-1 overflow-auto p-6 max-w-4xl mx-auto">
+              <div className="flex-1 w-full min-w-0 overflow-auto overscroll-contain p-6 max-w-4xl mx-auto">
                 <MarkdownViewer content={selectedFile.content} />
               </div>
             ) : // Editable markdown - preview only
             isMarkdown && isEditable && previewMode === "preview" ? (
-              <div className="flex-1 overflow-auto p-6 max-w-4xl mx-auto">
+              <div className="flex-1 w-full min-w-0 overflow-auto overscroll-contain p-6 max-w-4xl mx-auto">
                 <MarkdownViewer content={selectedFile.content} />
               </div>
             ) : // Editable markdown - split view
@@ -760,7 +760,7 @@ export default function Workspace() {
                     dropOverlayText="Drop file(s) to add"
                   />
                 </div>
-                <div className="flex-1 overflow-auto p-6 max-w-none hidden md:block">
+                <div className="flex-1 min-w-0 overflow-auto overscroll-contain p-6 max-w-none hidden md:block">
                   <MarkdownViewer content={selectedFile.content} />
                 </div>
               </div>

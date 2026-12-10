@@ -17,6 +17,16 @@ interface ChangelogEntry {
 
 const CHANGELOG: ChangelogEntry[] = [
   {
+    date: "2026-12-09",
+    version: "0.5.0",
+    changes: [
+      "Pastes can be 10x bigger now",
+      "Fixed scrolling on phones",
+      "Typing in big pastes is a lot faster",
+      "Security improvements across the site and server",
+    ],
+  },
+  {
     date: "2026-06-12",
     version: "0.4.0",
     changes: [
@@ -49,7 +59,7 @@ const CHANGELOG: ChangelogEntry[] = [
 ];
 
 // Bump this every time you add a new entry above
-export const CHANGELOG_VERSION = "0.3.0";
+export const CHANGELOG_VERSION = "0.5.0";
 
 const STORAGE_KEY = "rustybin-changelog-seen";
 
@@ -75,7 +85,7 @@ const Changelog: React.FC<ChangelogProps> = ({
   onOpenChange,
 }) => {
   const content = (
-    <DialogContent className="max-w-sm sm:max-w-2xl bg-popover border-[1px] border-border rounded overflow-y-auto max-h-[90vh]">
+    <DialogContent className="max-w-sm sm:max-w-2xl bg-popover border-[1px] border-border rounded overflow-y-auto max-h-[90dvh]">
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2 text-xl">
           <span className="icon-tile h-7 w-7 shrink-0">

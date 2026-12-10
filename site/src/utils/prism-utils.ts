@@ -1,5 +1,6 @@
 import Prism from "prismjs";
 import { getStoredPrismTheme, loadPrismTheme } from "./prism-theme-utils";
+import { escapeHtml, getPrismGrammar } from "@/lib/prism-grammar";
 
 // Import our CSS overrides (must be imported after the Prism theme is loaded)
 import "../styles/prism-overrides.css";
@@ -49,15 +50,16 @@ export const highlightWithPrism = (code: string, language: string): string => {
   if (!code) return "";
 
   try {
-    // Check if the language grammar exists
-    if (Prism.languages[language]) {
-      return Prism.highlight(code, Prism.languages[language], language);
+    const grammar = getPrismGrammar(language);
+    if (grammar) {
+      return Prism.highlight(code, grammar, language);
     }
 
     return Prism.highlight(code, Prism.languages.javascript, "javascript");
   } catch (error) {
     console.error("Prism highlighting error:", error);
-    return `<span>${code}</span>`;
+    // The result is injected as HTML; never fall back to raw paste content.
+    return escapeHtml(code);
   }
 };
 

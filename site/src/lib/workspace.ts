@@ -5,10 +5,17 @@ import {
   WorkspaceBundleSchema,
   validateBundle,
 } from "./workspace-types";
-import { PasteError } from "./paste";
+import { PasteError, isValidId } from "./paste";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_URL || "http://127.0.0.1:3000/v1";
+
+function workspaceUrl(id: string): string {
+  if (!isValidId(id)) {
+    throw new PasteError("Workspace not found", "NOT_FOUND");
+  }
+  return `${API_BASE_URL}/workspaces/${id}`;
+}
 
 /** API response schema for workspace creation */
 const CreateWorkspaceResponseSchema = z.object({
@@ -143,7 +150,7 @@ export async function getWorkspace(
   burnAfterRead: boolean;
   expiresAt: string | null;
 }> {
-  const response = await fetch(`${API_BASE_URL}/workspaces/${id}`);
+  const response = await fetch(workspaceUrl(id));
 
   if (response.status === 404) {
     throw new PasteError(
@@ -178,9 +185,10 @@ export async function updateWorkspace(
   encryptionKey: string,
   editKey: string
 ): Promise<boolean> {
+  const url = workspaceUrl(id);
   const encryptedData = await encodeBundle(bundle, encryptionKey);
 
-  const response = await fetch(`${API_BASE_URL}/workspaces/${id}`, {
+  const response = await fetch(url, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: encryptedData, edit_key: editKey }),
@@ -207,7 +215,7 @@ export async function deleteWorkspace(
   id: string,
   editKey: string
 ): Promise<boolean> {
-  const response = await fetch(`${API_BASE_URL}/workspaces/${id}`, {
+  const response = await fetch(workspaceUrl(id), {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ edit_key: editKey }),
