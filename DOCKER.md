@@ -52,8 +52,14 @@ VITE_API_URL=/v1
 # The browser is blocked by CORS if this doesn't include the URL you serve from.
 CORS_ALLOWED_ORIGINS=https://paste.example.com
 
-# Set to enable the admin dashboard at /admin (leave unset to keep it disabled)
-ADMIN_SECRET=change-me
+# Set to enable the admin dashboard at /admin (leave unset to keep it disabled).
+# Must be at least 16 characters; generate one with: openssl rand -base64 32
+ADMIN_SECRET=
+
+# Behind a reverse proxy, name the header it sets to the real client IP so
+# rate limits apply per client instead of to the proxy as a whole. Only set it
+# when port 3000 is NOT reachable directly, or clients can spoof the header.
+# CLIENT_IP_HEADER=X-Real-IP
 ```
 
 > **`VITE_API_URL` is baked in at build time**, not read at runtime. The published GHCR image is

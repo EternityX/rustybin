@@ -19,11 +19,21 @@ services:
       CREATE_RATE_LIMIT: ${CREATE_RATE_LIMIT:-15}
       UPDATE_RATE_LIMIT: ${UPDATE_RATE_LIMIT:-15}
       DELETE_RATE_LIMIT: ${DELETE_RATE_LIMIT:-15}
-      # Admin dashboard is disabled while ADMIN_SECRET is empty.
+      # Admin dashboard is disabled while ADMIN_SECRET is empty or < 16 characters.
       ADMIN_SECRET: ${ADMIN_SECRET:-}
       ADMIN_SESSION_HOURS: ${ADMIN_SESSION_HOURS:-24}
+      # Real-client-IP header set by your reverse proxy (empty = TCP peer).
+      CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-}
     volumes:
       - rustybin-data:/app/data
+    # Least privilege: only the data volume and /tmp are writable.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:

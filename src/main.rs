@@ -4,10 +4,11 @@ mod error;
 mod handlers;
 mod health;
 mod models;
+mod security;
 
 use axum::{
-    Json, Router,
-    extract::State,
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -25,7 +26,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use auth::require_admin_auth;
+use auth::{AdminAuth, require_admin_auth};
 use error::json_error;
 use handlers::admin::{
     admin_bulk_delete, admin_delete_paste, admin_list_pastes, admin_login, admin_logout,
@@ -136,12 +137,7 @@ fn add_rate_limit_headers(headers: &mut HeaderMap, remaining: u32, reset_after_s
 
 // Custom rate limiting middleware
 async fn rate_limit(req: Request<axum::body::Body>, next: Next) -> Result<Response, StatusCode> {
-    // Get the client's IP address
-    let ip = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|connect_info| connect_info.0.ip())
-        .unwrap_or_else(|| "0.0.0.0".parse().unwrap());
+    let ip = security::client_ip(&req);
 
     // Get the rate limiter from the request extensions
     let rate_limiter = req
@@ -197,6 +193,29 @@ async fn rate_limit(req: Request<axum::body::Body>, next: Next) -> Result<Respon
     }
 }
 
+/// Rate limiting for every admin route (login is limited by the POST bucket).
+async fn admin_rate_limit(
+    State(limiter): State<Arc<AppRateLimiter>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let ip = security::client_ip(&req);
+    match limiter.check_and_update(&ip, req.method()) {
+        Ok(remaining) => {
+            let mut response = next.run(req).await;
+            add_rate_limit_headers(response.headers_mut(), remaining, limiter.get_reset_time());
+            response
+        }
+        Err(reset_after) => {
+            let msg = format!("Too many requests. Try again in {} seconds", reset_after);
+            let mut response =
+                (StatusCode::TOO_MANY_REQUESTS, Json(json_error(&msg))).into_response();
+            add_rate_limit_headers(response.headers_mut(), 0, reset_after);
+            response
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Initialize tracing
@@ -209,9 +228,29 @@ async fn main() {
 
     // Load environment variables
     dotenv::dotenv().ok();
+    let is_production = env::var("RUST_ENV").unwrap_or_default() == "production";
 
     // Create database instance
     let db = Arc::new(Database::new());
+
+    // Expired pastes are otherwise only removed when someone requests them;
+    // purge them on a schedule so nothing outlives its expiry on disk.
+    {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5 * 60));
+            loop {
+                interval.tick().await;
+                let db = db.clone();
+                match tokio::task::spawn_blocking(move || db.purge_expired()).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(n)) => tracing::info!("Purged {} expired pastes", n),
+                    Ok(Err(e)) => tracing::error!("Failed to purge expired pastes: {}", e),
+                    Err(e) => tracing::error!("Expired paste purge task failed: {}", e),
+                }
+            }
+        });
+    }
 
     // Create health checker
     let health_checker = Arc::new(HealthChecker::new("data/pastes.db".to_string()));
@@ -222,19 +261,34 @@ async fn main() {
         .parse::<u16>()
         .expect("PORT must be a number");
 
-    // Get allowed origins from environment variable or use defaults
-    let allowed_origins_str = env::var("CORS_ALLOWED_ORIGINS")
-        .unwrap_or_else(|_| "https://rustybin.net,https://rustyb.in,http://localhost:8080,http://localhost:5173,https://api.rustybin.net,https://api.rustyb.in".to_string());
+    // Get allowed origins from environment variable or use defaults.
+    // Localhost origins are only trusted by default outside production.
+    let allowed_origins_str = env::var("CORS_ALLOWED_ORIGINS").unwrap_or_else(|_| {
+        let mut origins = "https://rustybin.net,https://rustyb.in,https://api.rustybin.net,https://api.rustyb.in".to_string();
+        if !is_production {
+            origins.push_str(",http://localhost:8080,http://localhost:5173");
+        }
+        origins
+    });
 
     let allowed_origins: Vec<axum::http::HeaderValue> = allowed_origins_str
         .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
         .map(|origin| {
+            assert!(
+                origin != "*",
+                "CORS_ALLOWED_ORIGINS must list explicit origins; '*' is not allowed with credentials"
+            );
             origin
-                .trim()
                 .parse()
-                .expect(&format!("Invalid origin URL: {}", origin))
+                .unwrap_or_else(|_| panic!("Invalid origin URL: {}", origin))
         })
         .collect();
+
+    if let Some(header) = security::client_ip_header() {
+        tracing::info!("Rate limiting keys on client IP from trusted header '{}'", header);
+    }
 
     // Configure CORS
     let cors = CorsLayer::new()
@@ -348,13 +402,13 @@ async fn main() {
         admin_read_limit,
     ));
 
-    // Conditionally register admin routes when ADMIN_SECRET is set
-    let app = if env::var("ADMIN_SECRET").is_ok() {
+    // Register admin routes only with a sufficiently strong ADMIN_SECRET
+    let app = if let Some(admin_auth) = AdminAuth::from_env().map(Arc::new) {
         tracing::info!("Admin dashboard enabled at /v1/admin");
         tracing::info!("Admin rate limits: login={}/min, read={}/min, delete={}/min",
             admin_login_limit, admin_read_limit, admin_delete_limit);
 
-        let admin_rl = admin_rate_limiter.clone();
+        let admin_limit = middleware::from_fn_with_state(admin_rate_limiter, admin_rate_limit);
 
         // Protected admin routes (require auth)
         let admin_protected = Router::new()
@@ -365,48 +419,19 @@ async fn main() {
             )
             .route("/v1/admin/pastes/{id}", delete(admin_delete_paste))
             .route("/v1/admin/logout", post(admin_logout))
-            .layer(middleware::from_fn(require_admin_auth))
+            .layer(middleware::from_fn_with_state(admin_auth.clone(), require_admin_auth))
             .with_state(db.clone());
 
-        // Public admin routes (login - rate limited separately)
-        let admin_rl_login = admin_rl.clone();
-        let admin_public = Router::new()
-            .route("/v1/admin/login", post(admin_login))
-            .layer(middleware::from_fn(move |req: Request<axum::body::Body>, next: Next| {
-                let limiter = admin_rl_login.clone();
-                async move {
-                    let ip = req
-                        .extensions()
-                        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                        .map(|ci| ci.0.ip())
-                        .unwrap_or_else(|| "0.0.0.0".parse().unwrap());
+        // Public admin route (login)
+        let admin_public = Router::new().route("/v1/admin/login", post(admin_login));
 
-                    match limiter.check_and_update(&ip, &Method::POST) {
-                        Ok(remaining) => {
-                            let mut response = next.run(req).await;
-                            let reset = limiter.get_reset_time();
-                            add_rate_limit_headers(response.headers_mut(), remaining, reset);
-                            Ok::<Response, StatusCode>(response)
-                        }
-                        Err(reset_after) => {
-                            let msg = format!(
-                                "Too many login attempts. Try again in {} seconds",
-                                reset_after
-                            );
-                            let mut response = (
-                                StatusCode::TOO_MANY_REQUESTS,
-                                Json(json_error(&msg)),
-                            ).into_response();
-                            add_rate_limit_headers(response.headers_mut(), 0, reset_after);
-                            Ok(response)
-                        }
-                    }
-                }
-            }));
-
-        app.merge(admin_protected).merge(admin_public)
+        app.merge(
+            admin_protected
+                .merge(admin_public)
+                .layer(Extension(admin_auth))
+                .layer(admin_limit),
+        )
     } else {
-        tracing::warn!("ADMIN_SECRET not set, admin dashboard is disabled");
         app
     };
 
@@ -414,11 +439,16 @@ async fn main() {
     let app = app.layer(cors);
 
     // Add static file serving for production
-    let app = if env::var("RUST_ENV").unwrap_or_default() == "production" {
+    let app = if is_production {
         app.fallback_service(ServeDir::new("dist").fallback(axum::routing::get(serve_spa)))
     } else {
         app
     };
+
+    // Outermost layers so they also cover the SPA fallback
+    let app = app
+        .layer(DefaultBodyLimit::max(security::MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn(security::security_headers));
 
     // Define the address to listen on
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

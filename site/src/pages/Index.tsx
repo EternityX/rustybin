@@ -11,6 +11,7 @@ import { processDroppedFiles } from "@/lib/file-drop";
 import type { ShareDialogData } from "@/lib/types";
 
 import { toast } from "sonner";
+import { MAX_PASTE_BYTES } from "@/lib/limits";
 import {
   extractKeyFromUrl,
   getPaste,
@@ -105,7 +106,7 @@ const Index: React.FC = () => {
     lines: 0,
     bytes: 0,
     encryptedBytes: 0,
-    remaining: 125000,
+    remaining: MAX_PASTE_BYTES,
   });
   const textRef = useRef("");
 
@@ -272,10 +273,9 @@ const Index: React.FC = () => {
     }
 
     const file = result.files[0];
-    const MAX_BYTES = 125000;
-    if (file.byteSize > MAX_BYTES) {
+    if (file.byteSize > MAX_PASTE_BYTES) {
       toast.error(
-        `${file.name} exceeds the size limit (${Math.round(file.byteSize / 1000)}KB / ${MAX_BYTES / 1000}KB)`,
+        `${file.name} exceeds the size limit (${Math.round(file.byteSize / 1000)}KB / ${MAX_PASTE_BYTES / 1000}KB)`,
       );
       return;
     }
@@ -697,7 +697,7 @@ const Index: React.FC = () => {
         canDelete={canEdit}
         onDelete={() => setDeleteDialogOpen(true)}
         byteCount={byteStats.encryptedBytes}
-        maxBytes={125000}
+        maxBytes={MAX_PASTE_BYTES}
         isOverLimit={byteStats.remaining < 0}
         showByteCounter={true}
         headerExtra={
@@ -799,13 +799,13 @@ const Index: React.FC = () => {
         )}
 
         <div className="flex flex-1 min-h-0">
-          <div className="flex flex-1 flex-col min-h-0">
+          <div className="flex flex-1 flex-col min-h-0 min-w-0">
             {showMarkdownRendered ? (
-              <div className="flex-1 overflow-auto p-6 max-w-4xl mx-auto">
+              <div className="flex-1 w-full min-w-0 overflow-auto overscroll-contain p-6 max-w-4xl mx-auto">
                 <MarkdownViewer content={text} />
               </div>
             ) : showPreviewControls && previewMode === "preview" ? (
-              <div className="flex-1 overflow-auto p-6 max-w-4xl mx-auto">
+              <div className="flex-1 w-full min-w-0 overflow-auto overscroll-contain p-6 max-w-4xl mx-auto">
                 <MarkdownViewer content={text} />
               </div>
             ) : showPreviewControls && previewMode === "split" ? (
@@ -823,7 +823,7 @@ const Index: React.FC = () => {
                     dropDisabled={isViewMode && !canEdit}
                   />
                 </div>
-                <div className="flex-1 overflow-auto p-6 max-w-none hidden md:block">
+                <div className="flex-1 min-w-0 overflow-auto overscroll-contain p-6 max-w-none hidden md:block">
                   <MarkdownViewer content={text} />
                 </div>
               </div>

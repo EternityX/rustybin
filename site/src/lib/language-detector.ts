@@ -107,6 +107,9 @@ function matchesLanguagePatterns(code: string, language: string): number {
   return patterns.filter((pattern) => pattern.test(code)).length;
 }
 
+/** Characters fed to language detection; keeps large pastes responsive. */
+const DETECTION_SAMPLE_CHARS = 20_000;
+
 /**
  * Gets top language suggestions based on highlight.js detection
  * @param code The code to analyze
@@ -123,14 +126,17 @@ export function getLanguageSuggestions(
 
   try {
     const languages = Object.keys(languageMapping);
-    const result = hljs.highlightAuto(code, languages);
+    // highlightAuto runs every grammar over the input on the main thread;
+    // a prefix is enough to identify the language of a large paste.
+    const sample = code.slice(0, DETECTION_SAMPLE_CHARS);
+    const result = hljs.highlightAuto(sample, languages);
 
     // Create a list to store all detected languages with their relevance
     const suggestions: LanguageSuggestion[] = [];
 
     // Add pattern-matched languages with relevance scaled by match count
     for (const language of Object.keys(languagePatterns)) {
-      const matchCount = matchesLanguagePatterns(code, language);
+      const matchCount = matchesLanguagePatterns(sample, language);
       if (matchCount > 0) {
         const mappedLanguage = language;
         const displayName =

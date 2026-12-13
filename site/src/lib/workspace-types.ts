@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_BUNDLE_SIZE } from "./limits";
 
 /** Schema for a workspace file node */
 const WorkspaceFileSchema = z.object({
@@ -57,7 +58,7 @@ export const MAX_WORKSPACE_FILES = 20;
 export const MAX_FOLDER_DEPTH = 3;
 
 /** Max bundle size in bytes (before encryption) */
-export const MAX_BUNDLE_SIZE = 200_000;
+export { MAX_BUNDLE_SIZE };
 
 /** Count total files in a tree (folders don't count) */
 export function countFiles(nodes: WorkspaceNode[]): number {

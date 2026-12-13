@@ -1,26 +1,31 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
-use std::env;
 use std::sync::Arc;
 
-use crate::auth::generate_token;
+use crate::auth::AdminAuth;
 use crate::db::Database;
 use crate::error::json_error;
 use crate::models::admin::{
     BulkDeleteRequest, BulkDeleteResponse, DeleteResponse, LoginRequest, PasteFilterParams,
-    PasteListItem, PasteListResponse, StatsQuery, StatsResponse, TimeSeriesPoint,
+    PasteListResponse, StatsQuery, StatsResponse, TimeSeriesPoint,
 };
+use crate::security::is_valid_id;
+
+fn cookie_headers(cookie: &str) -> HeaderMap {
+    let value = HeaderValue::from_str(cookie).expect("session cookie is visible ASCII");
+    HeaderMap::from_iter([(header::SET_COOKIE, value)])
+}
 
 /// POST /v1/admin/login - authenticate with admin secret.
-pub async fn admin_login(Json(body): Json<LoginRequest>) -> impl IntoResponse {
-    let admin_secret = env::var("ADMIN_SECRET").unwrap_or_default();
-
-    // Constant-time comparison to prevent timing attacks
-    if !constant_time_eq(body.secret.as_bytes(), admin_secret.as_bytes()) {
+pub async fn admin_login(
+    Extension(auth): Extension<Arc<AdminAuth>>,
+    Json(body): Json<LoginRequest>,
+) -> impl IntoResponse {
+    if !auth.verify_secret(&body.secret) {
         tracing::warn!("Admin login failed: invalid secret");
         return (
             StatusCode::UNAUTHORIZED,
@@ -29,39 +34,17 @@ pub async fn admin_login(Json(body): Json<LoginRequest>) -> impl IntoResponse {
         );
     }
 
-    match generate_token(&admin_secret) {
+    match auth.issue_token() {
         Ok((token, exp)) => {
             let expires_at = chrono::DateTime::from_timestamp(exp as i64, 0)
                 .map(|dt| dt.to_rfc3339())
                 .unwrap_or_default();
 
-            let session_hours: u64 = env::var("ADMIN_SESSION_HOURS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(24);
-            let max_age = session_hours * 3600;
-
-            let is_secure = env::var("RUST_ENV").unwrap_or_default() == "production";
-            let cookie = if is_secure {
-                format!(
-                    "admin_token={}; HttpOnly; Secure; SameSite=Strict; Path=/v1/admin; Max-Age={}",
-                    token, max_age
-                )
-            } else {
-                format!(
-                    "admin_token={}; HttpOnly; SameSite=Lax; Path=/v1/admin; Max-Age={}",
-                    token, max_age
-                )
-            };
-
-            let mut headers = HeaderMap::new();
-            headers.insert("set-cookie", HeaderValue::from_str(&cookie).unwrap());
-
             tracing::info!("Admin login successful");
 
             (
                 StatusCode::OK,
-                headers,
+                cookie_headers(&auth.session_cookie(&token)),
                 Json(serde_json::json!({
                     "success": true,
                     "expires_at": expires_at
@@ -79,23 +62,14 @@ pub async fn admin_login(Json(body): Json<LoginRequest>) -> impl IntoResponse {
     }
 }
 
-/// POST /v1/admin/logout - clear the admin session cookie.
-pub async fn admin_logout() -> impl IntoResponse {
-    let is_secure = env::var("RUST_ENV").unwrap_or_default() == "production";
-    let cookie = if is_secure {
-        "admin_token=; HttpOnly; Secure; SameSite=Strict; Path=/v1/admin; Max-Age=0"
-    } else {
-        "admin_token=; HttpOnly; SameSite=Lax; Path=/v1/admin; Max-Age=0"
-    };
-
-    let mut headers = HeaderMap::new();
-    headers.insert("set-cookie", HeaderValue::from_str(cookie).unwrap());
-
+/// POST /v1/admin/logout - end every admin session and clear the cookie.
+pub async fn admin_logout(Extension(auth): Extension<Arc<AdminAuth>>) -> impl IntoResponse {
+    auth.revoke_all_sessions();
     tracing::info!("Admin logout");
 
     (
         StatusCode::OK,
-        headers,
+        cookie_headers(&auth.expired_cookie()),
         Json(serde_json::json!({ "success": true })),
     )
 }
@@ -163,7 +137,7 @@ pub async fn admin_list_pastes(
 ) -> impl IntoResponse {
     let page = params.page.max(1);
     let limit = params.limit.clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let offset = (page - 1).saturating_mul(limit);
 
     match db.list_pastes_filtered(&params, limit, offset) {
         Ok((pastes, total)) => {
@@ -173,23 +147,8 @@ pub async fn admin_list_pastes(
                 (total + limit - 1) / limit
             };
 
-            let items: Vec<PasteListItem> = pastes
-                .into_iter()
-                .map(|p| PasteListItem {
-                    id: p.id,
-                    language: p.language,
-                    created_at: p.created_at.to_rfc3339(),
-                    size: p.data.len() as i64,
-                    paste_type: p.paste_type.unwrap_or_else(|| "paste".to_string()),
-                    burn_after_read: p.burn_after_read,
-                    has_expiration: p.expires_at.is_some(),
-                    expires_at: p.expires_at.map(|dt| dt.to_rfc3339()),
-                    encryption_version: p.encryption_version,
-                })
-                .collect();
-
             let response = PasteListResponse {
-                pastes: items,
+                pastes,
                 total,
                 page,
                 limit,
@@ -218,6 +177,11 @@ pub async fn admin_delete_paste(
     State(db): State<Arc<Database>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if !is_valid_id(&id) {
+        return (StatusCode::BAD_REQUEST, Json(json_error("Invalid paste ID format")))
+            .into_response();
+    }
+
     match db.delete_paste_admin(&id) {
         Ok(()) => {
             tracing::info!("Admin deleted paste: {}", id);
@@ -262,6 +226,11 @@ pub async fn admin_bulk_delete(
             .into_response();
     }
 
+    if !body.ids.iter().all(|id| is_valid_id(id)) {
+        return (StatusCode::BAD_REQUEST, Json(json_error("Invalid paste ID format")))
+            .into_response();
+    }
+
     let id_list = body
         .ids
         .iter()
@@ -297,15 +266,4 @@ pub async fn admin_bulk_delete(
                 .into_response()
         }
     }
-}
-
-/// Constant-time byte comparison to prevent timing attacks.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
 }

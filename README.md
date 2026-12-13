@@ -91,17 +91,18 @@ The backend can be configured using the following environment variables:
 |---|---|---|
 | `PORT` | Server port | `3000` |
 | `RUST_ENV` | Environment mode (`development` or `production`) | `development` |
-| `CORS_ALLOWED_ORIGINS` | Comma-separated list of allowed CORS origins | `https://rustybin.net,http://localhost:8080,http://localhost:5173,https://api.rustybin.net` |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated list of allowed CORS origins (`*` is rejected) | `https://rustybin.net,https://rustyb.in,https://api.rustybin.net,https://api.rustyb.in`, plus `http://localhost:8080,http://localhost:5173` outside production |
 | `READ_RATE_LIMIT` | Read operations per minute per IP | `45` |
 | `CREATE_RATE_LIMIT` | Create operations per minute per IP | `15` |
 | `UPDATE_RATE_LIMIT` | Update operations per minute per IP | `15` |
 | `DELETE_RATE_LIMIT` | Delete operations per minute per IP | `15` |
 | `RUST_LOG` | Logging level (error, warn, info, debug, trace) | `info` |
-| `ADMIN_SECRET` | Admin dashboard password (dashboard disabled if unset) | *(none)* |
-| `ADMIN_SESSION_HOURS` | Admin session duration in hours | `24` |
+| `ADMIN_SECRET` | Admin dashboard password, at least 16 characters (dashboard disabled if unset or shorter) | *(none)* |
+| `ADMIN_SESSION_HOURS` | Admin session duration in hours (1–168). Sessions also end on logout or server restart | `24` |
 | `ADMIN_LOGIN_RATE_LIMIT` | Admin login attempts per minute per IP | `5` |
 | `ADMIN_READ_RATE_LIMIT` | Admin read operations per minute | `60` |
 | `ADMIN_DELETE_RATE_LIMIT` | Admin delete operations per minute | `20` |
+| `CLIENT_IP_HEADER` | Header your reverse proxy sets to the real client IP (e.g. `X-Real-IP`, `CF-Connecting-IP`). Only set this when the server is reachable exclusively through that proxy, otherwise clients can spoof it to dodge rate limits | *(unset: TCP peer address)* |
 
 **Example .env file:**
 
@@ -116,7 +117,7 @@ DELETE_RATE_LIMIT=15
 RUST_LOG=info
 
 # Admin dashboard (omit ADMIN_SECRET to disable)
-ADMIN_SECRET=your-secure-admin-secret
+ADMIN_SECRET=generate-with-openssl-rand-base64-32
 ADMIN_SESSION_HOURS=24
 ```
 
@@ -182,7 +183,7 @@ These endpoints are only available when `ADMIN_SECRET` is configured.
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `POST` | `/v1/admin/login` | Authenticate with admin secret |
-| `POST` | `/v1/admin/logout` | Clear admin session |
+| `POST` | `/v1/admin/logout` | End all admin sessions |
 | `GET` | `/v1/admin/stats` | Dashboard statistics (with time range query params) |
 | `GET` | `/v1/admin/pastes` | Filtered, paginated paste list |
 | `DELETE` | `/v1/admin/pastes/:id` | Delete a single paste |

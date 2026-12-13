@@ -1,12 +1,17 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
+use rand::{Rng, distributions::Alphanumeric};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use rand::{distributions::Alphanumeric, Rng};
+use sha2::{Digest, Sha256};
 use sqlite::{Connection, State};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use thiserror::Error;
-use sha2::{Sha256, Digest};
+
+use crate::models::admin::{PasteFilterParams, PasteListItem};
+use crate::security::constant_time_eq;
 
 // Define the Paste struct
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,10 +25,6 @@ pub struct Paste {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_key: Option<String>, // Only returned on creation, never stored in plain text
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub edit_key_hash: Option<String>, // Only returned for admin listing
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub paste_type: Option<String>, // "paste" or "workspace", populated in admin queries
 }
 
 // Data structure for creating a new paste
@@ -56,28 +57,25 @@ pub struct DeletePasteData {
 pub enum DbError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] sqlite::Error),
-    
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    
-    #[error("Serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
-    
+
     #[error("Client-side encryption required")]
     ClientEncryptionRequired,
-    
+
     #[error("Character limit exceeded: {0} characters (maximum: {1})")]
     CharacterLimitExceeded(usize, usize),
-    
-    #[error("Paste with ID already exists")]
-    PasteAlreadyExists,
-    
+
+    #[error("Expiration must be between 1 and {MAX_EXPIRES_IN_MINUTES} minutes")]
+    InvalidExpiration,
+
+    #[error("Language must be at most {MAX_LANGUAGE_LEN} printable ASCII characters")]
+    InvalidLanguage,
+
     #[error("Invalid edit key")]
     InvalidEditKey,
-    
+
     #[error("Paste not found")]
     PasteNotFound,
-    
+
     #[error("Failed to generate unique ID after maximum retries")]
     IdGenerationFailed,
 }
@@ -96,15 +94,6 @@ impl std::fmt::Debug for Database {
     }
 }
 
-// Internal struct for encrypted paste data
-#[derive(Debug, Serialize, Deserialize)]
-struct PasteData {
-    title: String,
-    data: String,
-    language: String,
-    description: String,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DailyPasteStats {
     pub date: String,
@@ -121,11 +110,42 @@ pub struct DashboardStats {
     pub pastes_over_time: Vec<DailyPasteStats>,
 }
 
+/// A stored record as returned to viewers.
+struct StoredRecord {
+    data: String,
+    language: String,
+    created_at: DateTime<Utc>,
+    burn_after_read: bool,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl StoredRecord {
+    fn into_paste(self, id: &str) -> Paste {
+        Paste {
+            id: id.to_string(),
+            data: self.data,
+            language: self.language,
+            created_at: self.created_at,
+            encryption_version: ENCRYPTION_VERSION_CLIENT,
+            burn_after_read: self.burn_after_read,
+            expires_at: self.expires_at,
+            edit_key: None, // Never return edit key on get
+        }
+    }
+}
+
+/// Metadata of a record whose edit key has been verified.
+struct EditableRecord {
+    created_at: DateTime<Utc>,
+    burn_after_read: bool,
+    expires_at: Option<DateTime<Utc>>,
+}
+
 // Encryption version constants
 const ENCRYPTION_VERSION_CLIENT: u8 = 1;
 
-// Maximum character limit for pastes
-const MAX_PASTE_CHARACTERS: usize = 200000;
+// Maximum size of the stored (encrypted, base64) paste data in bytes
+pub(crate) const MAX_PASTE_CHARACTERS: usize = 2_000_000;
 
 // Maximum retries for ID generation
 const MAX_ID_GENERATION_RETRIES: u32 = 10;
@@ -136,73 +156,36 @@ const BASE_ID_LENGTH: usize = 6;
 // Maximum expiration time in minutes (1 week)
 const MAX_EXPIRES_IN_MINUTES: u32 = 10080;
 
-impl Database {
-    // Helper function to get precise UTF-8 byte count
-    fn get_utf8_byte_count(text: &str) -> usize {
-        text.as_bytes().len()
-    }
-    
-    // Generate a random alphanumeric ID
-    fn generate_id(length: usize) -> String {
-        rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(length)
-            .map(char::from)
-            .collect()
-    }
-    
-    // Hash an edit key for storage
-    fn hash_edit_key(edit_key: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(edit_key.as_bytes());
-        let result = hasher.finalize();
-        base64::encode(result)
-    }
-    
-    // Verify an edit key matches the stored hash
-    fn verify_edit_key(edit_key: &str, stored_hash: &str) -> bool {
-        let computed_hash = Self::hash_edit_key(edit_key);
-        computed_hash == stored_hash
-    }
-    
-    // Check if a paste ID already exists
-    fn paste_exists(&self, id: &str) -> Result<bool, DbError> {
-        let conn = self.connection.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT 1 FROM pastes WHERE id = ? LIMIT 1")?;
-        stmt.bind((1, id))?;
-        Ok(matches!(stmt.next()?, State::Row))
-    }
-    
-    // Generate a unique paste ID with collision detection
-    fn generate_unique_id(&self) -> Result<String, DbError> {
-        for retry in 0..MAX_ID_GENERATION_RETRIES {
-            // Increase ID length with retries to reduce collision probability
-            let length = BASE_ID_LENGTH + (retry as usize);
-            let id = Self::generate_id(length);
-            
-            if !self.paste_exists(&id)? {
-                return Ok(id);
-            }
-            
-            tracing::warn!("ID collision detected for '{}', retry {} with length {}", id, retry + 1, length + 1);
-        }
-        
-        Err(DbError::IdGenerationFailed)
-    }
+// Language is stored in plaintext and shown in the admin dashboard.
+const MAX_LANGUAGE_LEN: usize = 32;
 
+const RECORD_PASTE: &str = "paste";
+const RECORD_WORKSPACE: &str = "workspace";
+
+fn timestamp_to_datetime(ts: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(ts, 0).unwrap_or_else(Utc::now)
+}
+
+fn is_expired(expires_at: Option<i64>) -> bool {
+    expires_at.is_some_and(|exp| Utc::now().timestamp() > exp)
+}
+
+impl Database {
     pub fn new() -> Self {
-        // Ensure data directory exists
         let data_dir = PathBuf::from("data");
         fs::create_dir_all(&data_dir).expect("Failed to create data directory");
-        
-        // Initialize database connection
-        let db_path = data_dir.join("pastes.db");
-        let connection = Connection::open(db_path).expect("Failed to open database");
-        
+        Self::open(data_dir.join("pastes.db"))
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        let connection = Connection::open(path).expect("Failed to open database");
+
         // Enable foreign keys and WAL mode
         connection.execute("PRAGMA foreign_keys = ON;").expect("Failed to set foreign_keys pragma");
         connection.execute("PRAGMA journal_mode = WAL;").expect("Failed to set journal_mode pragma");
-        
+        // Overwrite deleted content so burned/expired ciphertext does not linger in free pages.
+        connection.execute("PRAGMA secure_delete = ON;").expect("Failed to set secure_delete pragma");
+
         // Create tables if they don't exist (includes all columns)
         connection.execute("
             CREATE TABLE IF NOT EXISTS pastes (
@@ -216,12 +199,12 @@ impl Database {
                 expires_at INTEGER
             );
         ").expect("Failed to create pastes table");
-        
+
         // Migration: Add columns if they don't exist
         let _ = connection.execute("ALTER TABLE pastes ADD COLUMN edit_key_hash TEXT;");
         let _ = connection.execute("ALTER TABLE pastes ADD COLUMN burn_after_read INTEGER NOT NULL DEFAULT 0;");
         let _ = connection.execute("ALTER TABLE pastes ADD COLUMN expires_at INTEGER;");
-        
+
         connection.execute("
             CREATE INDEX IF NOT EXISTS idx_pastes_created_at ON pastes(created_at DESC);
         ").expect("Failed to create index");
@@ -234,46 +217,123 @@ impl Database {
             connection: Arc::new(Mutex::new(connection)),
         }
     }
-    
-    // Store client-encrypted paste with edit key
-    fn store_client_encrypted_paste(
+
+    /// Lock the connection. A panic while holding the lock must not brick
+    /// every later request, so poisoning is ignored: SQLite statements are
+    /// atomic and leave no half-written Rust state behind.
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.connection.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Generate a random alphanumeric ID (ThreadRng is a CSPRNG)
+    fn generate_id(length: usize) -> String {
+        rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(length)
+            .map(char::from)
+            .collect()
+    }
+
+    // Hash an edit key for storage. Edit keys carry ~190 bits of entropy,
+    // so an unsalted fast hash is sufficient.
+    fn hash_edit_key(edit_key: &str) -> String {
+        BASE64.encode(Sha256::digest(edit_key.as_bytes()))
+    }
+
+    // Verify an edit key matches the stored hash
+    fn verify_edit_key(edit_key: &str, stored_hash: &str) -> bool {
+        constant_time_eq(Self::hash_edit_key(edit_key).as_bytes(), stored_hash.as_bytes())
+    }
+
+    fn validate_content(data: &str) -> Result<(), DbError> {
+        if data.len() > MAX_PASTE_CHARACTERS {
+            return Err(DbError::CharacterLimitExceeded(data.len(), MAX_PASTE_CHARACTERS));
+        }
+        if data.is_empty() {
+            return Err(DbError::ClientEncryptionRequired);
+        }
+        Ok(())
+    }
+
+    fn validate_language(language: &str) -> Result<(), DbError> {
+        if language.len() > MAX_LANGUAGE_LEN
+            || !language.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return Err(DbError::InvalidLanguage);
+        }
+        Ok(())
+    }
+
+    fn expiry_timestamp(expires_in_minutes: Option<u32>) -> Result<Option<i64>, DbError> {
+        match expires_in_minutes {
+            None => Ok(None),
+            Some(m) if m == 0 || m > MAX_EXPIRES_IN_MINUTES => Err(DbError::InvalidExpiration),
+            Some(m) => Ok(Some(Utc::now().timestamp() + i64::from(m) * 60)),
+        }
+    }
+
+    fn id_exists(conn: &Connection, id: &str) -> Result<bool, DbError> {
+        let mut stmt = conn.prepare("SELECT 1 FROM pastes WHERE id = ? LIMIT 1")?;
+        stmt.bind((1, id))?;
+        Ok(stmt.next()? == State::Row)
+    }
+
+    // Generate a unique paste ID with collision detection. Runs under the
+    // same lock as the insert so two creators cannot claim the same ID.
+    fn generate_unique_id(conn: &Connection) -> Result<String, DbError> {
+        for retry in 0..MAX_ID_GENERATION_RETRIES {
+            // Increase ID length with retries to reduce collision probability
+            let length = BASE_ID_LENGTH + (retry as usize);
+            let id = Self::generate_id(length);
+
+            if !Self::id_exists(conn, &id)? {
+                return Ok(id);
+            }
+
+            tracing::warn!("ID collision detected, retry {} with length {}", retry + 1, length + 1);
+        }
+
+        Err(DbError::IdGenerationFailed)
+    }
+
+    fn delete_row(conn: &Connection, id: &str) -> Result<bool, DbError> {
+        let mut stmt = conn.prepare("DELETE FROM pastes WHERE id = ?")?;
+        stmt.bind((1, id))?;
+        stmt.next()?;
+        Ok(conn.change_count() > 0)
+    }
+
+    /// Store client-encrypted data and return the record with its one-time edit key.
+    fn insert_record(
         &self,
-        id: String,
         data: String,
         language: String,
-        created_at: DateTime<Utc>,
-        edit_key_hash: String,
+        record_type: &str,
         burn_after_read: bool,
         expires_at: Option<i64>,
-        record_type: &str,
     ) -> Result<Paste, DbError> {
-        let timestamp = created_at.timestamp() as i64;
-        let burn_flag = if burn_after_read { 1 } else { 0 };
+        let edit_key = Self::generate_id(32);
+        let edit_key_hash = Self::hash_edit_key(&edit_key);
+        let created_at = Utc::now();
 
-        // Insert into database
-        let conn = self.connection.lock().unwrap();
+        let conn = self.conn();
+        let id = Self::generate_unique_id(&conn)?;
+
         let mut stmt = conn.prepare(
             "INSERT INTO pastes (id, data, language, created_at, encryption_version, edit_key_hash, burn_after_read, expires_at, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )?;
-
-        // Bind parameters
         stmt.bind((1, id.as_str()))?;
         stmt.bind((2, data.as_str()))?;
         stmt.bind((3, language.as_str()))?;
-        stmt.bind((4, timestamp.to_string().as_str()))?;
-        stmt.bind((5, ENCRYPTION_VERSION_CLIENT.to_string().as_str()))?;
+        stmt.bind((4, created_at.timestamp()))?;
+        stmt.bind((5, i64::from(ENCRYPTION_VERSION_CLIENT)))?;
         stmt.bind((6, edit_key_hash.as_str()))?;
-        stmt.bind((7, burn_flag.to_string().as_str()))?;
-
-        // Handle optional expires_at
-        if let Some(exp) = expires_at {
-            stmt.bind((8, exp.to_string().as_str()))?;
-        } else {
-            stmt.bind((8, sqlite::Value::Null))?;
+        stmt.bind((7, i64::from(burn_after_read)))?;
+        match expires_at {
+            Some(exp) => stmt.bind((8, exp))?,
+            None => stmt.bind((8, sqlite::Value::Null))?,
         }
-
         stmt.bind((9, record_type))?;
-
         stmt.next()?;
 
         Ok(Paste {
@@ -283,261 +343,164 @@ impl Database {
             created_at,
             encryption_version: ENCRYPTION_VERSION_CLIENT,
             burn_after_read,
-            expires_at: expires_at.map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now())),
-            edit_key: None, // Will be set by caller
-            edit_key_hash: None,
-            paste_type: None,
+            expires_at: expires_at.map(timestamp_to_datetime),
+            edit_key: Some(edit_key),
         })
+    }
+
+    /// Fetch a record for viewing.
+    ///
+    /// Expired records are deleted and reported missing. Burn-after-read
+    /// records are deleted inside the same critical section as the read, so
+    /// concurrent requests can never both receive the content; if the delete
+    /// fails the content is not returned either.
+    fn read_record(&self, id: &str, record_type: &str) -> Result<Option<StoredRecord>, DbError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT data, language, created_at, encryption_version, burn_after_read, expires_at FROM pastes WHERE id = ? AND type = ?"
+        )?;
+        stmt.bind((1, id))?;
+        stmt.bind((2, record_type))?;
+        if stmt.next()? != State::Row {
+            return Ok(None);
+        }
+
+        let data = stmt.read::<String, _>(0)?;
+        let language = stmt.read::<String, _>(1)?;
+        let created_at = stmt.read::<i64, _>(2)?;
+        let encryption_version = stmt.read::<i64, _>(3)?;
+        let burn_after_read = stmt.read::<i64, _>(4)? != 0;
+        let expires_at = stmt.read::<Option<i64>, _>(5)?;
+        drop(stmt);
+
+        if is_expired(expires_at) {
+            Self::delete_row(&conn, id)?;
+            return Ok(None);
+        }
+
+        if encryption_version != i64::from(ENCRYPTION_VERSION_CLIENT) {
+            return Ok(None);
+        }
+
+        if burn_after_read {
+            Self::delete_row(&conn, id)?;
+        }
+
+        Ok(Some(StoredRecord {
+            data,
+            language,
+            created_at: timestamp_to_datetime(created_at),
+            burn_after_read,
+            expires_at: expires_at.map(timestamp_to_datetime),
+        }))
+    }
+
+    /// Verify the edit key of a live (unexpired) record.
+    fn authorize_edit(
+        conn: &Connection,
+        id: &str,
+        record_type: &str,
+        edit_key: &str,
+    ) -> Result<EditableRecord, DbError> {
+        let mut stmt = conn.prepare(
+            "SELECT edit_key_hash, created_at, burn_after_read, expires_at FROM pastes WHERE id = ? AND type = ?"
+        )?;
+        stmt.bind((1, id))?;
+        stmt.bind((2, record_type))?;
+        if stmt.next()? != State::Row {
+            return Err(DbError::PasteNotFound);
+        }
+
+        let stored_hash = stmt.read::<Option<String>, _>(0)?;
+        let created_at = stmt.read::<i64, _>(1)?;
+        let burn_after_read = stmt.read::<i64, _>(2)? != 0;
+        let expires_at = stmt.read::<Option<i64>, _>(3)?;
+        drop(stmt);
+
+        if is_expired(expires_at) {
+            Self::delete_row(conn, id)?;
+            return Err(DbError::PasteNotFound);
+        }
+
+        match stored_hash {
+            Some(hash) if !hash.is_empty() && Self::verify_edit_key(edit_key, &hash) => {
+                Ok(EditableRecord {
+                    created_at: timestamp_to_datetime(created_at),
+                    burn_after_read,
+                    expires_at: expires_at.map(timestamp_to_datetime),
+                })
+            }
+            _ => Err(DbError::InvalidEditKey),
+        }
     }
 
     pub fn create_paste(&self, paste_data: CreatePasteData) -> Result<Paste, DbError> {
-        // Check character limit before processing - using explicit UTF-8 byte count
-        let byte_count = Self::get_utf8_byte_count(&paste_data.data);
-        
-        tracing::debug!("Paste data length (bytes): {}", byte_count);
-        
-        if byte_count > MAX_PASTE_CHARACTERS {
-            return Err(DbError::CharacterLimitExceeded(byte_count, MAX_PASTE_CHARACTERS));
-        }
-        
-        if paste_data.data.is_empty() {
-            return Err(DbError::ClientEncryptionRequired);
-        }
-        
-        // Validate expiration time (max 1 week = 10080 minutes)
-        let expires_at = if let Some(minutes) = paste_data.expires_in_minutes {
-            if minutes == 0 || minutes > MAX_EXPIRES_IN_MINUTES {
-                return Err(DbError::CharacterLimitExceeded(minutes as usize, MAX_EXPIRES_IN_MINUTES as usize));
-            }
-            let expires_timestamp = Utc::now().timestamp() + (minutes as i64 * 60);
-            Some(expires_timestamp)
-        } else {
-            None
-        };
-        
-        // Generate unique ID with collision detection
-        let id = self.generate_unique_id()?;
-        
-        // Generate edit key (32 bytes, base64 encoded)
-        let edit_key = Self::generate_id(32);
-        let edit_key_hash = Self::hash_edit_key(&edit_key);
+        Self::validate_content(&paste_data.data)?;
+        Self::validate_language(&paste_data.language)?;
+        let expires_at = Self::expiry_timestamp(paste_data.expires_in_minutes)?;
 
-        let now = Utc::now();
-        
-        // Store the client-encrypted paste with edit key hash and advanced options
-        let mut paste = self.store_client_encrypted_paste(
-            id,
+        self.insert_record(
             paste_data.data,
             paste_data.language,
-            now,
-            edit_key_hash,
+            RECORD_PASTE,
             paste_data.burn_after_read,
             expires_at,
-            "paste",
-        )?;
-        
-        // Set the edit key on the returned paste (only on creation)
-        paste.edit_key = Some(edit_key);
-
-        Ok(paste)
+        )
     }
 
-    pub fn get_encrypted_paste(&self, id: &str) -> Option<(String, String, DateTime<Utc>)> {
-        let conn = self.connection.lock().unwrap();
-        
-        let mut stmt = conn.prepare("SELECT data, language, created_at, encryption_version FROM pastes WHERE id = ?")
-            .ok()?;
-            
-        stmt.bind((1, id)).ok()?;
-        
-        if let State::Row = stmt.next().ok()? {
-            let data = stmt.read::<String, _>(0).ok()?;
-            let language = stmt.read::<String, _>(1).ok()?;
-            let created_at = stmt.read::<i64, _>(2).ok()?;
-            let encryption_version = stmt.read::<i64, _>(3).ok().unwrap_or(0) as u8;
-            
-            // Only return the encrypted data for client-side decryption
-            if encryption_version == ENCRYPTION_VERSION_CLIENT {
-                let timestamp = DateTime::from_timestamp(created_at, 0).unwrap_or_else(|| Utc::now());
-                return Some((data, language, timestamp));
-            }
-        }
-        
-        None
+    pub fn get_paste(&self, id: &str) -> Result<Option<Paste>, DbError> {
+        Ok(self.read_record(id, RECORD_PASTE)?.map(|r| r.into_paste(id)))
     }
 
-    pub fn get_paste(&self, id: &str) -> Option<Paste> {
-        // First, check if paste exists and get its metadata
-        let (encrypted_data, language, created_at, burn_after_read, expires_at) = {
-            let conn = self.connection.lock().unwrap();
-            let mut stmt = conn.prepare(
-                "SELECT data, language, created_at, encryption_version, burn_after_read, expires_at FROM pastes WHERE id = ?"
-            ).ok()?;
-            
-            stmt.bind((1, id)).ok()?;
-            
-            if let State::Row = stmt.next().ok()? {
-                let data = stmt.read::<String, _>(0).ok()?;
-                let language = stmt.read::<String, _>(1).ok()?;
-                let created_at_ts = stmt.read::<i64, _>(2).ok()?;
-                let encryption_version = stmt.read::<i64, _>(3).ok().unwrap_or(0) as u8;
-                let burn_after_read = stmt.read::<i64, _>(4).ok().unwrap_or(0) != 0;
-                let expires_at: Option<i64> = stmt.read::<Option<i64>, _>(5).ok().flatten();
-                
-                if encryption_version != ENCRYPTION_VERSION_CLIENT {
-                    return None;
-                }
-                
-                let timestamp = DateTime::from_timestamp(created_at_ts, 0).unwrap_or_else(|| Utc::now());
-                (data, language, timestamp, burn_after_read, expires_at)
-            } else {
-                return None;
-            }
-        };
-        
-        // Check if paste has expired
-        if let Some(exp_ts) = expires_at {
-            if Utc::now().timestamp() > exp_ts {
-                // Delete expired paste
-                self.delete_paste(id);
-                return None;
-            }
-        }
-        
-        // If burn_after_read is enabled, delete the paste after reading
-        if burn_after_read {
-            self.delete_paste(id);
-        }
-        
-        Some(Paste {
-            id: id.to_string(),
-            data: encrypted_data,
-            language,
-            created_at,
-            encryption_version: ENCRYPTION_VERSION_CLIENT,
-            burn_after_read,
-            expires_at: expires_at.map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now())),
-            edit_key: None, // Never return edit key on get
-            edit_key_hash: None,
-            paste_type: None,
-        })
-    }
-    
     pub fn update_paste(&self, id: &str, update_data: UpdatePasteData) -> Result<Paste, DbError> {
-        // Check character limit
-        let byte_count = Self::get_utf8_byte_count(&update_data.data);
-        if byte_count > MAX_PASTE_CHARACTERS {
-            return Err(DbError::CharacterLimitExceeded(byte_count, MAX_PASTE_CHARACTERS));
-        }
-        
-        if update_data.data.is_empty() {
-            return Err(DbError::ClientEncryptionRequired);
-        }
-        
-        let conn = self.connection.lock().unwrap();
-        
-        // First, get the stored edit_key_hash and other metadata
-        let mut stmt = conn.prepare("SELECT edit_key_hash, created_at, burn_after_read, expires_at FROM pastes WHERE id = ?")?;
-        stmt.bind((1, id))?;
-        
-        let (stored_hash, created_at, burn_after_read, expires_at) = if let State::Row = stmt.next()? {
-            let hash: Option<String> = stmt.read::<Option<String>, _>(0).ok().flatten();
-            let created_at = stmt.read::<i64, _>(1).unwrap_or(0);
-            let burn_after_read = stmt.read::<i64, _>(2).unwrap_or(0) != 0;
-            let expires_at_ts = stmt.read::<Option<i64>, _>(3).unwrap_or(None);
-            
-            let timestamp = DateTime::from_timestamp(created_at, 0).unwrap_or_else(|| Utc::now());
-            let expires_at = expires_at_ts.map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now()));
-            
-            match hash {
-                Some(h) if !h.is_empty() => (h, timestamp, burn_after_read, expires_at),
-                _ => return Err(DbError::InvalidEditKey), // No edit key set for this paste
-            }
-        } else {
-            return Err(DbError::PasteNotFound);
-        };
-        
-        // Verify the edit key
-        if !Self::verify_edit_key(&update_data.edit_key, &stored_hash) {
-            return Err(DbError::InvalidEditKey);
-        }
-        
-        // Update the paste
-        let mut update_stmt = conn.prepare("UPDATE pastes SET data = ?, language = ? WHERE id = ?")?;
-        update_stmt.bind((1, update_data.data.as_str()))?;
-        update_stmt.bind((2, update_data.language.as_str()))?;
-        update_stmt.bind((3, id))?;
-        update_stmt.next()?;
-        
+        Self::validate_content(&update_data.data)?;
+        Self::validate_language(&update_data.language)?;
+
+        let conn = self.conn();
+        let record = Self::authorize_edit(&conn, id, RECORD_PASTE, &update_data.edit_key)?;
+
+        let mut stmt = conn.prepare("UPDATE pastes SET data = ?, language = ? WHERE id = ? AND type = ?")?;
+        stmt.bind((1, update_data.data.as_str()))?;
+        stmt.bind((2, update_data.language.as_str()))?;
+        stmt.bind((3, id))?;
+        stmt.bind((4, RECORD_PASTE))?;
+        stmt.next()?;
+
         Ok(Paste {
             id: id.to_string(),
             data: String::new(),
             language: update_data.language,
-            created_at,
+            created_at: record.created_at,
             encryption_version: ENCRYPTION_VERSION_CLIENT,
-            burn_after_read,
-            expires_at,
+            burn_after_read: record.burn_after_read,
+            expires_at: record.expires_at,
             edit_key: None,
-            edit_key_hash: None,
-            paste_type: None,
         })
     }
 
-    pub fn delete_paste(&self, id: &str) -> bool {
-        let conn = self.connection.lock().unwrap();
-        
-        // First check if paste exists
-        let mut check_stmt = match conn.prepare("SELECT 1 FROM pastes WHERE id = ?") {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        
-        if check_stmt.bind((1, id)).is_err() {
-            return false;
-        }
-        
-        let exists = matches!(check_stmt.next(), Ok(State::Row));
-        if !exists {
-            return false;
-        }
-        
-        // Delete the paste
-        let mut stmt = match conn.prepare("DELETE FROM pastes WHERE id = ?") {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        
-        if stmt.bind((1, id)).is_err() {
-            return false;
-        }
-        
-        matches!(stmt.next(), Ok(_))
-    }
-    
     pub fn delete_paste_with_key(&self, id: &str, delete_data: DeletePasteData) -> Result<(), DbError> {
-        let conn = self.connection.lock().unwrap();
-        
-        // First get the stored edit_key_hash
-        let mut stmt = conn.prepare("SELECT edit_key_hash FROM pastes WHERE id = ?")?;
-        stmt.bind((1, id))?;
-        
-        if stmt.next()? != State::Row {
-            return Err(DbError::PasteNotFound);
-        }
-        
-        let stored_hash: String = stmt.read::<String, _>("edit_key_hash")?;
-        
-        // Verify the edit key
-        if !Self::verify_edit_key(&delete_data.edit_key, &stored_hash) {
-            return Err(DbError::InvalidEditKey);
-        }
-        
-        // Delete the paste
-        let mut delete_stmt = conn.prepare("DELETE FROM pastes WHERE id = ?")?;
-        delete_stmt.bind((1, id))?;
-        delete_stmt.next()?;
-        
+        let conn = self.conn();
+        Self::authorize_edit(&conn, id, RECORD_PASTE, &delete_data.edit_key)?;
+        Self::delete_row(&conn, id)?;
         Ok(())
+    }
+
+    /// Delete every expired record; returns how many were removed.
+    pub fn purge_expired(&self) -> Result<usize, DbError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("DELETE FROM pastes WHERE expires_at IS NOT NULL AND expires_at < ?")?;
+        stmt.bind((1, Utc::now().timestamp()))?;
+        stmt.next()?;
+        drop(stmt);
+        Ok(conn.change_count())
+    }
+
+    fn query_i64(conn: &Connection, sql: &str) -> Result<i64, DbError> {
+        let mut stmt = conn.prepare(sql)?;
+        match stmt.next()? {
+            State::Row => Ok(stmt.read::<Option<i64>, _>(0)?.unwrap_or(0)),
+            State::Done => Ok(0),
+        }
     }
 
     /// Retrieve dashboard statistics, optionally filtered by time range.
@@ -551,9 +514,10 @@ impl Database {
         custom_start: Option<i64>,
         custom_end: Option<i64>,
     ) -> Result<DashboardStats, DbError> {
-        let conn = self.connection.lock().unwrap();
+        let conn = self.conn();
 
-        // Build the time filter WHERE clause for summary cards
+        // Build the time filter WHERE clause for summary cards. Only
+        // fixed strings and i64 values are interpolated.
         let time_filter = match range {
             "24h" => "WHERE created_at >= CAST(strftime('%s', 'now', '-24 hours') AS INTEGER)".to_string(),
             "7d" => "WHERE created_at >= CAST(strftime('%s', 'now', '-7 days') AS INTEGER)".to_string(),
@@ -567,109 +531,68 @@ impl Database {
             "all" => String::new(),
             _ => "WHERE created_at >= CAST(strftime('%s', 'now', '-7 days') AS INTEGER)".to_string(),
         };
+        let and_or_where = if time_filter.is_empty() { "WHERE" } else { "AND" };
 
-        let total_pastes: i64 = conn
-            .prepare(&format!("SELECT COUNT(*) FROM pastes {}", time_filter))?
-            .into_iter()
-            .map(|row| row.unwrap().read::<i64, _>(0))
-            .next()
-            .unwrap();
-
-        let pending_expiration: i64 = conn
-            .prepare(&format!(
-                "SELECT COUNT(*) FROM pastes {} {} expires_at IS NOT NULL",
-                time_filter,
-                if time_filter.is_empty() { "WHERE" } else { "AND" }
-            ))?
-            .into_iter()
-            .map(|row| row.unwrap().read::<i64, _>(0))
-            .next()
-            .unwrap();
-
-        let unread_pastes: i64 = conn
-            .prepare(&format!(
-                "SELECT COUNT(*) FROM pastes {} {} burn_after_read = 1",
-                time_filter,
-                if time_filter.is_empty() { "WHERE" } else { "AND" }
-            ))?
-            .into_iter()
-            .map(|row| row.unwrap().read::<i64, _>(0))
-            .next()
-            .unwrap();
-
-        let total_size: i64 = conn
-            .prepare(&format!(
-                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM pastes {}",
-                time_filter
-            ))?
-            .into_iter()
-            .map(|row| row.unwrap().read::<i64, _>(0))
-            .next()
-            .unwrap_or(0);
+        let total_pastes = Self::query_i64(&conn, &format!("SELECT COUNT(*) FROM pastes {}", time_filter))?;
+        let pending_expiration = Self::query_i64(
+            &conn,
+            &format!("SELECT COUNT(*) FROM pastes {} {} expires_at IS NOT NULL", time_filter, and_or_where),
+        )?;
+        let unread_pastes = Self::query_i64(
+            &conn,
+            &format!("SELECT COUNT(*) FROM pastes {} {} burn_after_read = 1", time_filter, and_or_where),
+        )?;
+        let total_size = Self::query_i64(
+            &conn,
+            &format!("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM pastes {}", time_filter),
+        )?;
 
         let mut language_stats = std::collections::HashMap::new();
-        let lang_stmt = conn.prepare(&format!(
+        let lang_stmt = conn.prepare(format!(
             "SELECT language, COUNT(*) FROM pastes {} GROUP BY language",
             time_filter
         ))?;
         for row in lang_stmt.into_iter() {
             let row = row?;
-            let language = row.read::<&str, _>(0).to_string();
-            let count = row.read::<i64, _>(1);
+            let language = row.try_read::<&str, _>(0)?.to_string();
+            let count = row.try_read::<i64, _>(1)?;
             language_stats.insert(language, count);
         }
 
         // Time-series query
         let mut pastes_over_time = Vec::new();
 
-        let time_query = match range {
-            "24h" => format!(
-                "SELECT strftime('%Y-%m-%d %H:00', datetime(created_at, 'unixepoch')) as date, COUNT(*) as count \
-                 FROM pastes {} GROUP BY date ORDER BY date ASC",
-                time_filter
-            ),
-            "7d" | "30d" => format!(
-                "SELECT date(datetime(created_at, 'unixepoch')) as date, COUNT(*) as count \
-                 FROM pastes {} GROUP BY date ORDER BY date ASC",
-                time_filter
-            ),
+        let hourly = "strftime('%Y-%m-%d %H:00', datetime(created_at, 'unixepoch'))";
+        let daily = "date(datetime(created_at, 'unixepoch'))";
+        let monthly = "strftime('%Y-%m', datetime(created_at, 'unixepoch'))";
+        let bucket = match range {
+            "24h" => hourly,
+            "7d" | "30d" => daily,
             "custom" => {
-                let span = custom_end.unwrap_or(0) - custom_start.unwrap_or(0);
+                let span = custom_end.unwrap_or(0).saturating_sub(custom_start.unwrap_or(0));
                 if span <= 172800 {
                     // <= 48 hours: hourly
-                    format!(
-                        "SELECT strftime('%Y-%m-%d %H:00', datetime(created_at, 'unixepoch')) as date, COUNT(*) as count \
-                         FROM pastes {} GROUP BY date ORDER BY date ASC",
-                        time_filter
-                    )
+                    hourly
                 } else if span <= 7776000 {
                     // <= 90 days: daily
-                    format!(
-                        "SELECT date(datetime(created_at, 'unixepoch')) as date, COUNT(*) as count \
-                         FROM pastes {} GROUP BY date ORDER BY date ASC",
-                        time_filter
-                    )
+                    daily
                 } else {
                     // > 90 days: monthly
-                    format!(
-                        "SELECT strftime('%Y-%m', datetime(created_at, 'unixepoch')) as date, COUNT(*) as count \
-                         FROM pastes {} GROUP BY date ORDER BY date ASC",
-                        time_filter
-                    )
+                    monthly
                 }
             }
-            _ => format!(
-                "SELECT strftime('%Y-%m', datetime(created_at, 'unixepoch')) as date, COUNT(*) as count \
-                 FROM pastes {} GROUP BY date ORDER BY date ASC",
-                time_filter
-            ),
+            _ => monthly,
         };
+        let time_query = format!(
+            "SELECT {} as date, COUNT(*) as count FROM pastes {} GROUP BY date ORDER BY date ASC",
+            bucket, time_filter
+        );
 
         let time_stmt = conn.prepare(&time_query)?;
         for row in time_stmt.into_iter() {
             let row = row?;
-            let date = row.read::<&str, _>(0).to_string();
-            let count = row.read::<i64, _>(1);
+            let date = row.try_read::<&str, _>(0)?.to_string();
+            let count = row.try_read::<i64, _>(1)?;
             pastes_over_time.push(DailyPasteStats { date, count });
         }
 
@@ -682,55 +605,9 @@ impl Database {
             pastes_over_time,
         })
     }
-    
-    pub fn list_pastes(&self, limit: i64, offset: i64) -> Result<Vec<Paste>, DbError> {
-        let conn = self.connection.lock().unwrap();
-        
-        let mut stmt = conn.prepare("
-            SELECT id, data, language, created_at, encryption_version, burn_after_read, expires_at, edit_key_hash 
-            FROM pastes 
-            ORDER BY created_at DESC 
-            LIMIT ? OFFSET ?
-        ")?;
-        
-        stmt.bind((1, limit))?;
-        stmt.bind((2, offset))?;
-        
-        let mut pastes = Vec::new();
-        
-        for row in stmt.into_iter() {
-            let row = row?;
-            let id = row.read::<&str, _>("id").to_string();
-            let data = row.read::<&str, _>("data").to_string();
-            let language = row.read::<&str, _>("language").to_string();
-            let created_at_ts = row.read::<i64, _>("created_at");
-            let encryption_version = row.read::<i64, _>("encryption_version") as u8;
-            let burn_after_read = row.read::<i64, _>("burn_after_read") != 0;
-            let expires_at_ts = row.read::<Option<i64>, _>("expires_at");
-            let edit_key_hash: Option<String> = row.read::<Option<&str>, _>("edit_key_hash").map(|s| s.to_string());
-            
-            let created_at = DateTime::from_timestamp(created_at_ts, 0).unwrap_or_else(|| Utc::now());
-            let expires_at = expires_at_ts.map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now()));
-            
-            pastes.push(Paste {
-                id,
-                data, // Encrypted data
-                language,
-                created_at,
-                encryption_version,
-                burn_after_read,
-                expires_at,
-                edit_key: None,
-                edit_key_hash,
-                paste_type: None,
-            });
-        }
-        
-        Ok(pastes)
-    }
 
     pub fn delete_paste_admin(&self, id: &str) -> Result<(), DbError> {
-        if self.delete_paste(id) {
+        if Self::delete_row(&self.conn(), id)? {
             Ok(())
         } else {
             Err(DbError::PasteNotFound)
@@ -738,57 +615,50 @@ impl Database {
     }
 
     /// List pastes with dynamic filters, sorting, and pagination.
+    /// Ciphertext never leaves the database; only its size is reported.
     ///
     /// Returns (pastes, total_count) for pagination metadata.
     pub fn list_pastes_filtered(
         &self,
-        params: &crate::models::admin::PasteFilterParams,
+        params: &PasteFilterParams,
         limit: i64,
         offset: i64,
-    ) -> Result<(Vec<Paste>, i64), DbError> {
-        let conn = self.connection.lock().unwrap();
+    ) -> Result<(Vec<PasteListItem>, i64), DbError> {
+        let conn = self.conn();
 
-        // Build dynamic WHERE clause
-        let mut conditions: Vec<String> = Vec::new();
+        // Build dynamic WHERE clause; every user value is bound, never interpolated.
+        let mut conditions: Vec<&str> = Vec::new();
         let mut bind_values: Vec<sqlite::Value> = Vec::new();
 
-        if let Some(ref lang) = params.language {
-            conditions.push("language = ?".to_string());
+        if let Some(lang) = &params.language {
+            conditions.push("language = ?");
             bind_values.push(sqlite::Value::String(lang.clone()));
         }
-        if let Some(ref pt) = params.paste_type {
-            conditions.push("type = ?".to_string());
+        if let Some(pt) = &params.paste_type {
+            conditions.push("type = ?");
             bind_values.push(sqlite::Value::String(pt.clone()));
         }
         if let Some(burn) = params.burn {
-            conditions.push("burn_after_read = ?".to_string());
-            bind_values.push(sqlite::Value::Integer(if burn { 1 } else { 0 }));
+            conditions.push("burn_after_read = ?");
+            bind_values.push(sqlite::Value::Integer(i64::from(burn)));
         }
         if let Some(has_exp) = params.expiration {
-            if has_exp {
-                conditions.push("expires_at IS NOT NULL".to_string());
-            } else {
-                conditions.push("expires_at IS NULL".to_string());
-            }
+            conditions.push(if has_exp { "expires_at IS NOT NULL" } else { "expires_at IS NULL" });
         }
         if let Some(start) = params.start_date {
-            conditions.push("created_at >= ?".to_string());
+            conditions.push("created_at >= ?");
             bind_values.push(sqlite::Value::Integer(start));
         }
         if let Some(end) = params.end_date {
-            conditions.push("created_at <= ?".to_string());
+            conditions.push("created_at <= ?");
             bind_values.push(sqlite::Value::Integer(end));
         }
-        if let Some(ref search) = params.search {
+        if let Some(search) = &params.search {
+            conditions.push("id LIKE ?");
             if search.contains('%') || search.contains('_') {
-                conditions.push("id LIKE ?".to_string());
                 bind_values.push(sqlite::Value::String(search.clone()));
             } else {
-                // Try exact match first, fallback to contains
-                conditions.push("id LIKE ?".to_string());
-                bind_values.push(sqlite::Value::String(
-                    format!("%{}%", search),
-                ));
+                bind_values.push(sqlite::Value::String(format!("%{}%", search)));
             }
         }
 
@@ -799,40 +669,27 @@ impl Database {
         };
 
         // Whitelist sort columns
-        let valid_sorts = [
-            "id", "language", "created_at", "type",
-            "burn_after_read", "expires_at",
-        ];
-        let sort_col = if valid_sorts.contains(&params.sort.as_str()) {
-            // "size" sorts by data length
-            params.sort.as_str()
-        } else if params.sort == "size" {
-            "LENGTH(data)"
-        } else {
-            "created_at"
+        let sort_col = match params.sort.as_str() {
+            col @ ("id" | "language" | "created_at" | "type" | "burn_after_read" | "expires_at") => col,
+            "size" => "LENGTH(data)",
+            _ => "created_at",
         };
-        let sort_dir = if params.order.to_uppercase() == "ASC" {
-            "ASC"
-        } else {
-            "DESC"
-        };
+        let sort_dir = if params.order.eq_ignore_ascii_case("ASC") { "ASC" } else { "DESC" };
 
         // Count query
-        let count_sql = format!("SELECT COUNT(*) FROM pastes {}", where_clause);
-        let mut count_stmt = conn.prepare(&count_sql)?;
+        let mut count_stmt = conn.prepare(format!("SELECT COUNT(*) FROM pastes {}", where_clause))?;
         for (i, val) in bind_values.iter().enumerate() {
             count_stmt.bind((i + 1, val))?;
         }
-        let total: i64 = count_stmt
-            .into_iter()
-            .map(|row| row.unwrap().read::<i64, _>(0))
-            .next()
-            .unwrap_or(0);
+        let total = match count_stmt.next()? {
+            State::Row => count_stmt.read::<i64, _>(0)?,
+            State::Done => 0,
+        };
 
         // Data query
         let data_sql = format!(
-            "SELECT id, data, language, created_at, encryption_version, \
-             burn_after_read, expires_at, edit_key_hash, type \
+            "SELECT id, LENGTH(data) AS size, language, created_at, encryption_version, \
+             burn_after_read, expires_at, type \
              FROM pastes {} ORDER BY {} {} LIMIT ? OFFSET ?",
             where_clause, sort_col, sort_dir
         );
@@ -848,34 +705,19 @@ impl Database {
         let mut pastes = Vec::new();
         for row in data_stmt.into_iter() {
             let row = row?;
-            let id = row.read::<&str, _>("id").to_string();
-            let data = row.read::<&str, _>("data").to_string();
-            let language = row.read::<&str, _>("language").to_string();
-            let created_at_ts = row.read::<i64, _>("created_at");
-            let enc_ver = row.read::<i64, _>("encryption_version") as u8;
-            let burn = row.read::<i64, _>("burn_after_read") != 0;
-            let expires_ts = row.read::<Option<i64>, _>("expires_at");
-            let edit_hash: Option<String> = row
-                .read::<Option<&str>, _>("edit_key_hash")
-                .map(|s| s.to_string());
-            let ptype = row.read::<&str, _>("type").to_string();
-
-            let created_at = DateTime::from_timestamp(created_at_ts, 0)
-                .unwrap_or_else(|| Utc::now());
-            let expires_at = expires_ts
-                .map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now()));
-
-            pastes.push(Paste {
-                id,
-                data,
-                language,
-                created_at,
-                encryption_version: enc_ver,
-                burn_after_read: burn,
+            let expires_at = row
+                .try_read::<Option<i64>, _>("expires_at")?
+                .map(|ts| timestamp_to_datetime(ts).to_rfc3339());
+            pastes.push(PasteListItem {
+                id: row.try_read::<&str, _>("id")?.to_string(),
+                language: row.try_read::<&str, _>("language")?.to_string(),
+                created_at: timestamp_to_datetime(row.try_read::<i64, _>("created_at")?).to_rfc3339(),
+                size: row.try_read::<i64, _>("size")?,
+                paste_type: row.try_read::<&str, _>("type")?.to_string(),
+                burn_after_read: row.try_read::<i64, _>("burn_after_read")? != 0,
+                has_expiration: expires_at.is_some(),
                 expires_at,
-                edit_key: None,
-                edit_key_hash: edit_hash,
-                paste_type: Some(ptype),
+                encryption_version: u8::try_from(row.try_read::<i64, _>("encryption_version")?).unwrap_or(0),
             });
         }
 
@@ -889,11 +731,12 @@ impl Database {
         &self,
         ids: &[String],
     ) -> Result<(usize, Vec<String>), DbError> {
+        let conn = self.conn();
         let mut deleted = 0usize;
         let mut not_found = Vec::new();
 
         for id in ids {
-            if self.delete_paste(id) {
+            if Self::delete_row(&conn, id)? {
                 deleted += 1;
             } else {
                 not_found.push(id.clone());
@@ -911,176 +754,187 @@ impl Database {
         burn_after_read: bool,
         expires_in_minutes: Option<u32>,
     ) -> Result<Paste, DbError> {
-        // Check character limit
-        let byte_count = Self::get_utf8_byte_count(&data);
-        if byte_count > MAX_PASTE_CHARACTERS {
-            return Err(DbError::CharacterLimitExceeded(byte_count, MAX_PASTE_CHARACTERS));
-        }
+        Self::validate_content(&data)?;
+        let expires_at = Self::expiry_timestamp(expires_in_minutes)?;
 
-        if data.is_empty() {
-            return Err(DbError::ClientEncryptionRequired);
-        }
-
-        // Validate expiration time
-        let expires_at = if let Some(minutes) = expires_in_minutes {
-            if minutes == 0 || minutes > MAX_EXPIRES_IN_MINUTES {
-                return Err(DbError::CharacterLimitExceeded(minutes as usize, MAX_EXPIRES_IN_MINUTES as usize));
-            }
-            let expires_timestamp = Utc::now().timestamp() + (minutes as i64 * 60);
-            Some(expires_timestamp)
-        } else {
-            None
-        };
-
-        let id = self.generate_unique_id()?;
-        let edit_key = Self::generate_id(32);
-        let edit_key_hash = Self::hash_edit_key(&edit_key);
-        let now = Utc::now();
-
-        let mut paste = self.store_client_encrypted_paste(
-            id,
+        self.insert_record(
             data,
-            "workspace".to_string(),
-            now,
-            edit_key_hash,
+            RECORD_WORKSPACE.to_string(),
+            RECORD_WORKSPACE,
             burn_after_read,
             expires_at,
-            "workspace",
-        )?;
-
-        paste.edit_key = Some(edit_key);
-        Ok(paste)
+        )
     }
 
-    pub fn get_workspace(&self, id: &str) -> Option<Paste> {
-        let (encrypted_data, created_at, burn_after_read, expires_at) = {
-            let conn = self.connection.lock().unwrap();
-            let mut stmt = conn.prepare(
-                "SELECT data, created_at, encryption_version, burn_after_read, expires_at FROM pastes WHERE id = ? AND type = 'workspace'"
-            ).ok()?;
-
-            stmt.bind((1, id)).ok()?;
-
-            if let State::Row = stmt.next().ok()? {
-                let data = stmt.read::<String, _>(0).ok()?;
-                let created_at_ts = stmt.read::<i64, _>(1).ok()?;
-                let encryption_version = stmt.read::<i64, _>(2).ok().unwrap_or(0) as u8;
-                let burn_after_read = stmt.read::<i64, _>(3).ok().unwrap_or(0) != 0;
-                let expires_at: Option<i64> = stmt.read::<Option<i64>, _>(4).ok().flatten();
-
-                if encryption_version != ENCRYPTION_VERSION_CLIENT {
-                    return None;
-                }
-
-                let timestamp = DateTime::from_timestamp(created_at_ts, 0).unwrap_or_else(|| Utc::now());
-                (data, timestamp, burn_after_read, expires_at)
-            } else {
-                return None;
-            }
-        };
-
-        // Check if workspace has expired
-        if let Some(exp_ts) = expires_at {
-            if Utc::now().timestamp() > exp_ts {
-                self.delete_paste(id);
-                return None;
-            }
-        }
-
-        // If burn_after_read is enabled, delete after reading
-        if burn_after_read {
-            self.delete_paste(id);
-        }
-
-        Some(Paste {
-            id: id.to_string(),
-            data: encrypted_data,
-            language: "workspace".to_string(),
-            created_at,
-            encryption_version: ENCRYPTION_VERSION_CLIENT,
-            burn_after_read,
-            expires_at: expires_at.map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now())),
-            edit_key: None,
-            edit_key_hash: None,
-            paste_type: None,
-        })
+    pub fn get_workspace(&self, id: &str) -> Result<Option<Paste>, DbError> {
+        Ok(self.read_record(id, RECORD_WORKSPACE)?.map(|r| r.into_paste(id)))
     }
 
     pub fn update_workspace(&self, id: &str, data: String, edit_key: String) -> Result<Paste, DbError> {
-        let byte_count = Self::get_utf8_byte_count(&data);
-        if byte_count > MAX_PASTE_CHARACTERS {
-            return Err(DbError::CharacterLimitExceeded(byte_count, MAX_PASTE_CHARACTERS));
-        }
+        Self::validate_content(&data)?;
 
-        if data.is_empty() {
-            return Err(DbError::ClientEncryptionRequired);
-        }
+        let conn = self.conn();
+        let record = Self::authorize_edit(&conn, id, RECORD_WORKSPACE, &edit_key)?;
 
-        let conn = self.connection.lock().unwrap();
-
-        let mut stmt = conn.prepare("SELECT edit_key_hash, created_at, burn_after_read, expires_at FROM pastes WHERE id = ? AND type = 'workspace'")?;
-        stmt.bind((1, id))?;
-
-        let (stored_hash, created_at, burn_after_read, expires_at) = if let State::Row = stmt.next()? {
-            let hash: Option<String> = stmt.read::<Option<String>, _>(0).ok().flatten();
-            let created_at = stmt.read::<i64, _>(1).unwrap_or(0);
-            let burn_after_read = stmt.read::<i64, _>(2).unwrap_or(0) != 0;
-            let expires_at_ts = stmt.read::<Option<i64>, _>(3).unwrap_or(None);
-
-            let timestamp = DateTime::from_timestamp(created_at, 0).unwrap_or_else(|| Utc::now());
-            let expires_at = expires_at_ts.map(|ts| DateTime::from_timestamp(ts, 0).unwrap_or_else(|| Utc::now()));
-
-            match hash {
-                Some(h) if !h.is_empty() => (h, timestamp, burn_after_read, expires_at),
-                _ => return Err(DbError::InvalidEditKey),
-            }
-        } else {
-            return Err(DbError::PasteNotFound);
-        };
-
-        if !Self::verify_edit_key(&edit_key, &stored_hash) {
-            return Err(DbError::InvalidEditKey);
-        }
-
-        let mut update_stmt = conn.prepare("UPDATE pastes SET data = ? WHERE id = ? AND type = 'workspace'")?;
-        update_stmt.bind((1, data.as_str()))?;
-        update_stmt.bind((2, id))?;
-        update_stmt.next()?;
+        let mut stmt = conn.prepare("UPDATE pastes SET data = ? WHERE id = ? AND type = ?")?;
+        stmt.bind((1, data.as_str()))?;
+        stmt.bind((2, id))?;
+        stmt.bind((3, RECORD_WORKSPACE))?;
+        stmt.next()?;
 
         Ok(Paste {
             id: id.to_string(),
             data: String::new(),
-            language: "workspace".to_string(),
-            created_at,
+            language: RECORD_WORKSPACE.to_string(),
+            created_at: record.created_at,
             encryption_version: ENCRYPTION_VERSION_CLIENT,
-            burn_after_read,
-            expires_at,
+            burn_after_read: record.burn_after_read,
+            expires_at: record.expires_at,
             edit_key: None,
-            edit_key_hash: None,
-            paste_type: None,
         })
     }
 
     pub fn delete_workspace_with_key(&self, id: &str, edit_key: &str) -> Result<(), DbError> {
-        let conn = self.connection.lock().unwrap();
-
-        let mut stmt = conn.prepare("SELECT edit_key_hash FROM pastes WHERE id = ? AND type = 'workspace'")?;
-        stmt.bind((1, id))?;
-
-        if stmt.next()? != State::Row {
-            return Err(DbError::PasteNotFound);
-        }
-
-        let stored_hash: String = stmt.read::<String, _>("edit_key_hash")?;
-
-        if !Self::verify_edit_key(edit_key, &stored_hash) {
-            return Err(DbError::InvalidEditKey);
-        }
-
-        let mut delete_stmt = conn.prepare("DELETE FROM pastes WHERE id = ? AND type = 'workspace'")?;
-        delete_stmt.bind((1, id))?;
-        delete_stmt.next()?;
-
+        let conn = self.conn();
+        Self::authorize_edit(&conn, id, RECORD_WORKSPACE, edit_key)?;
+        Self::delete_row(&conn, id)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Database {
+        Database::open(":memory:")
+    }
+
+    fn paste(burn_after_read: bool) -> CreatePasteData {
+        CreatePasteData {
+            data: "ciphertext".to_string(),
+            language: "rust".to_string(),
+            burn_after_read,
+            expires_in_minutes: None,
+        }
+    }
+
+    fn set_expiry(db: &Database, id: &str, ts: i64) {
+        let conn = db.conn();
+        let mut stmt = conn.prepare("UPDATE pastes SET expires_at = ? WHERE id = ?").unwrap();
+        stmt.bind((1, ts)).unwrap();
+        stmt.bind((2, id)).unwrap();
+        stmt.next().unwrap();
+    }
+
+    #[test]
+    fn burn_after_read_is_served_exactly_once() {
+        let db = Arc::new(db());
+        let id = db.create_paste(paste(true)).unwrap().id;
+
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                let id = id.clone();
+                std::thread::spawn(move || db.get_paste(&id).unwrap().is_some())
+            })
+            .collect();
+        let served = readers.into_iter().map(|h| h.join().unwrap()).filter(|&s| s).count();
+
+        assert_eq!(served, 1);
+        assert!(db.get_paste(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn paste_and_workspace_endpoints_do_not_cross() {
+        let db = db();
+        let p = db.create_paste(paste(false)).unwrap();
+        let w = db.create_workspace("ciphertext".to_string(), false, None).unwrap();
+        let p_key = p.edit_key.unwrap();
+        let w_key = w.edit_key.unwrap();
+
+        assert!(db.get_workspace(&p.id).unwrap().is_none());
+        assert!(db.get_paste(&w.id).unwrap().is_none());
+
+        let update = UpdatePasteData {
+            data: "x".to_string(),
+            language: "rust".to_string(),
+            edit_key: w_key.clone(),
+        };
+        assert!(matches!(db.update_paste(&w.id, update), Err(DbError::PasteNotFound)));
+        assert!(matches!(
+            db.delete_workspace_with_key(&p.id, &p_key),
+            Err(DbError::PasteNotFound)
+        ));
+        assert!(db.get_workspace(&w.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn expired_records_cannot_be_read_or_edited() {
+        let db = db();
+        let created = db.create_paste(paste(false)).unwrap();
+        let key = created.edit_key.unwrap();
+        set_expiry(&db, &created.id, Utc::now().timestamp() - 1);
+
+        let update = UpdatePasteData {
+            data: "x".to_string(),
+            language: "rust".to_string(),
+            edit_key: key,
+        };
+        assert!(matches!(db.update_paste(&created.id, update), Err(DbError::PasteNotFound)));
+        assert!(db.get_paste(&created.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn purge_removes_only_expired_records() {
+        let db = db();
+        let expired = db.create_paste(paste(false)).unwrap().id;
+        let live = db.create_paste(paste(false)).unwrap().id;
+        set_expiry(&db, &expired, Utc::now().timestamp() - 1);
+        set_expiry(&db, &live, Utc::now().timestamp() + 3600);
+
+        assert_eq!(db.purge_expired().unwrap(), 1);
+        assert!(db.get_paste(&live).unwrap().is_some());
+    }
+
+    #[test]
+    fn wrong_or_missing_edit_key_is_rejected() {
+        let db = db();
+        let created = db.create_paste(paste(false)).unwrap();
+        let delete = |key: &str| {
+            db.delete_paste_with_key(&created.id, DeletePasteData { edit_key: key.to_string() })
+        };
+        assert!(matches!(delete("wrong"), Err(DbError::InvalidEditKey)));
+        assert!(matches!(delete(""), Err(DbError::InvalidEditKey)));
+        assert!(delete(created.edit_key.as_deref().unwrap()).is_ok());
+        assert!(db.get_paste(&created.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_bad_language_and_expiration() {
+        let db = db();
+        let mut long_lang = paste(false);
+        long_lang.language = "x".repeat(MAX_LANGUAGE_LEN + 1);
+        assert!(matches!(db.create_paste(long_lang), Err(DbError::InvalidLanguage)));
+
+        let mut control = paste(false);
+        control.language = "rust\nINJECTED".to_string();
+        assert!(matches!(db.create_paste(control), Err(DbError::InvalidLanguage)));
+
+        for minutes in [0, MAX_EXPIRES_IN_MINUTES + 1] {
+            let mut p = paste(false);
+            p.expires_in_minutes = Some(minutes);
+            assert!(matches!(db.create_paste(p), Err(DbError::InvalidExpiration)));
+        }
+    }
+
+    #[test]
+    fn edit_key_hash_format_is_stable() {
+        // Existing rows store base64(SHA-256(edit_key)); changing the encoding
+        // would lock owners out of their pastes.
+        assert_eq!(
+            Database::hash_edit_key("abc"),
+            "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+        );
     }
 }

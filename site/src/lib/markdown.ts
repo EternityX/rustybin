@@ -12,15 +12,7 @@ import taskLists from "markdown-it-task-lists";
 import anchor from "markdown-it-anchor";
 import DOMPurify from "dompurify";
 import Prism from "prismjs";
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
+import { escapeHtml, getPrismGrammar } from "./prism-grammar";
 
 // Initialize markdown-it with full features
 const md = new MarkdownIt({
@@ -35,9 +27,10 @@ const md = new MarkdownIt({
   // markdown-it wraps the return value in <pre><code class="language-X">...</code></pre>
   // so we return only the highlighted inner HTML
   highlight(str: string, lang: string): string {
-    if (lang && Prism.languages[lang]) {
+    const grammar = lang ? getPrismGrammar(lang) : undefined;
+    if (grammar) {
       try {
-        return Prism.highlight(str, Prism.languages[lang], lang);
+        return Prism.highlight(str, grammar, lang);
       } catch {
         // fall through
       }

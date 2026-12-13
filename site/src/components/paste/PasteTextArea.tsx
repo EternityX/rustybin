@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -11,6 +12,19 @@ import { getPrismLanguage } from "@/utils/language-utils";
 import { highlightWithPrism } from "@/utils/prism-utils";
 import { usePrismTheme } from "@/utils/prism-theme-utils";
 import { Loader2, Upload } from "lucide-react";
+import { MAX_PASTE_BYTES } from "@/lib/limits";
+import { escapeHtml } from "@/lib/prism-grammar";
+
+/** Documents up to this size are re-highlighted on every edit. */
+const SYNC_HIGHLIGHT_CHARS = 20_000;
+/** Larger documents are highlighted after this long without edits. */
+const HIGHLIGHT_IDLE_MS = 400;
+/**
+ * Editable documents beyond this size stay plain text: their highlighted
+ * markup is megabytes of spans and costs seconds of DOM work per pass.
+ * Read-only views are still highlighted (once, on load).
+ */
+const MAX_EDITABLE_HIGHLIGHT_CHARS = 100_000;
 
 export interface PasteTextAreaHandle {
   getTextarea: () => HTMLTextAreaElement | null;
@@ -72,7 +86,7 @@ const PasteTextArea = forwardRef<PasteTextAreaHandle, PasteTextAreaProps>(
       isLoading = false,
       showLineNumbers = true,
       autoFocus = true,
-      maxCharacters = 125000,
+      maxCharacters = MAX_PASTE_BYTES,
       onLimitExceeded,
       onByteStatsChange,
       placeholder = "Paste away! Your pastes are securely encrypted by your browser before they're saved to our server.",
@@ -131,12 +145,33 @@ const PasteTextArea = forwardRef<PasteTextAreaHandle, PasteTextAreaProps>(
     useImperativeHandle(ref, () => ({
       getTextarea: () => editorRef.current?.querySelector("textarea") ?? null,
     }));
-    const [charStats, setCharStats] = useState({
-      lines: 0,
-      bytes: 0,
-      encryptedBytes: 0,
-      remaining: maxCharacters,
-    });
+    // Highlighted HTML for the last (code, language) pair. The editor calls
+    // `highlight` on every render, and most renders (stats, drag state,
+    // parent updates) don't change the text.
+    const highlightCacheRef = useRef<{
+      code: string;
+      language: string;
+      html: string;
+      highlighted: boolean;
+    } | null>(null);
+
+    // Large documents are only highlighted once typing pauses, and large
+    // editable ones not at all (see MAX_EDITABLE_HIGHLIGHT_CHARS).
+    const highlightLimit = readOnly ? Infinity : MAX_EDITABLE_HIGHLIGHT_CHARS;
+    const [settledText, setSettledText] = useState(text);
+    useEffect(() => {
+      if (text.length <= SYNC_HIGHLIGHT_CHARS || text.length > highlightLimit) return;
+      const timer = setTimeout(() => setSettledText(text), HIGHLIGHT_IDLE_MS);
+      return () => clearTimeout(timer);
+    }, [text, highlightLimit]);
+
+    const lineCount = useMemo(() => {
+      let count = 1;
+      for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+        count++;
+      }
+      return count;
+    }, [text]);
 
     // Calculate if theme is light based on background luminance
     const isLightTheme = (() => {
@@ -180,74 +215,55 @@ const PasteTextArea = forwardRef<PasteTextAreaHandle, PasteTextAreaProps>(
       }
     }, [background, textColor]);
 
-    // Update character stats whenever text changes
+    // Report size stats whenever text changes
     useEffect(() => {
-      const calculateStats = () => {
-        if (!text)
-          return {
-            lines: 0,
-            bytes: 0,
-            encryptedBytes: 0,
-            remaining: maxCharacters,
-          };
-
-        // Count lines
-        const lines = text.split("\n").length;
-
-        // Get exact byte count using UTF-8 encoding
-        const bytes = getUtf8ByteLength(text);
-
-        // Calculate estimated encrypted size
-        const encryptedBytes = getEstimatedEncryptedSize(bytes);
-
-        // Calculate remaining space based on encrypted size
-        const remaining = maxCharacters - encryptedBytes;
-
-        return {
-          lines,
-          bytes,
-          encryptedBytes,
-          remaining,
-        };
+      const bytes = text ? getUtf8ByteLength(text) : 0;
+      const encryptedBytes = text ? getEstimatedEncryptedSize(bytes) : 0;
+      const stats = {
+        lines: text ? lineCount : 0,
+        bytes,
+        encryptedBytes,
+        remaining: maxCharacters - encryptedBytes,
       };
 
-      const stats = calculateStats();
-      setCharStats(stats);
+      onByteStatsChange?.(stats);
+      onLimitExceeded?.(stats.remaining < 0);
+    }, [text, lineCount, maxCharacters, onLimitExceeded, onByteStatsChange]);
 
-      // Notify parent component of byte stats
-      if (onByteStatsChange) {
-        onByteStatsChange(stats);
-      }
-
-      // Notify parent component if limit is exceeded
-      if (onLimitExceeded) {
-        onLimitExceeded(stats.remaining < 0);
-      }
-    }, [text, maxCharacters, onLimitExceeded, onByteStatsChange]);
+    const prismLanguage = getPrismLanguage(language);
 
     const highlightCode = useCallback(
       (code: string) => {
         if (!code) return "";
 
-        try {
-          const prismLanguage = getPrismLanguage(language);
-          return highlightWithPrism(code, prismLanguage);
-        } catch (error) {
-          console.error("Error in highlight function:", error);
-          return code
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;");
+        // While a large document is being edited, show plain text so each
+        // keystroke doesn't re-tokenize the whole document.
+        const highlight =
+          code.length <= SYNC_HIGHLIGHT_CHARS ||
+          (code.length <= highlightLimit && code === settledText);
+
+        const cached = highlightCacheRef.current;
+        if (
+          cached &&
+          cached.code === code &&
+          cached.language === prismLanguage &&
+          cached.highlighted === highlight
+        ) {
+          return cached.html;
         }
+
+        const html = highlight
+          ? highlightWithPrism(code, prismLanguage)
+          : escapeHtml(code);
+        highlightCacheRef.current = { code, language: prismLanguage, html, highlighted: highlight };
+        return html;
       },
-      [language],
+      [prismLanguage, settledText, highlightLimit],
     );
 
-    // Generate line numbers if needed
-    const renderLineNumbers = () => {
+    // Line numbers only re-render when the number of lines changes
+    const lineNumbers = useMemo(() => {
       if (!showLineNumbers) return null;
-
-      const lineCount = text.split("\n").length;
 
       // Calculate appropriate colors for line numbers
       const lineNumberColor = isLightTheme
@@ -274,9 +290,7 @@ const PasteTextArea = forwardRef<PasteTextAreaHandle, PasteTextAreaProps>(
           ))}
         </div>
       );
-    };
-
-    const isOverLimit = charStats.remaining < 0;
+    }, [showLineNumbers, isLightTheme, lineCount]);
 
     return (
       <div
@@ -296,7 +310,7 @@ const PasteTextArea = forwardRef<PasteTextAreaHandle, PasteTextAreaProps>(
         )}
         <div
           ref={editorRef}
-          className="editor-scroll-container absolute inset-0 overflow-auto font-mono flex flex-col"
+          className="editor-scroll-container absolute inset-0 overflow-auto overscroll-contain font-mono flex flex-col"
           style={{ backgroundColor: background }}
         >
           {isLoading && (
@@ -307,7 +321,7 @@ const PasteTextArea = forwardRef<PasteTextAreaHandle, PasteTextAreaProps>(
               </div>
             </div>
           )}
-          {renderLineNumbers()}
+          {lineNumbers}
           <Editor
             value={text}
             onValueChange={readOnly || isLoading ? () => {} : setText}

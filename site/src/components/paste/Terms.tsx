@@ -17,7 +17,7 @@ interface TermsProps {
 
 const Terms: React.FC<TermsProps> = ({ trigger, open, onOpenChange }) => {
   const content = (
-    <DialogContent className="sm:max-w-2xl bg-popover border-[1px] border-border rounded overflow-y-auto max-h-[90vh]">
+    <DialogContent className="sm:max-w-2xl bg-popover border-[1px] border-border rounded overflow-y-auto max-h-[90dvh]">
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2 text-xl">
           <span className="icon-tile h-7 w-7 shrink-0">
