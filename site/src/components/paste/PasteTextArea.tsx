@@ -7,13 +7,19 @@ import React, {
   useRef,
   useState,
 } from "react";
-import Editor from "react-simple-code-editor";
+import EditorModule from "react-simple-code-editor";
 import { getPrismLanguage } from "@/utils/language-utils";
 import { highlightWithPrism } from "@/utils/prism-utils";
 import { usePrismTheme } from "@/utils/prism-theme-utils";
 import { Loader2, Upload } from "lucide-react";
 import { MAX_PASTE_BYTES } from "@/lib/limits";
 import { escapeHtml } from "@/lib/prism-grammar";
+
+// The package is CommonJS with an `exports.default`. Vite resolves its default
+// import to the whole `module.exports`, while Vitest unwraps it.
+const Editor =
+  (EditorModule as unknown as { default?: typeof EditorModule }).default ??
+  EditorModule;
 
 /** Documents up to this size are re-highlighted on every edit. */
 const SYNC_HIGHLIGHT_CHARS = 20_000;

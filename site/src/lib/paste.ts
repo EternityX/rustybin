@@ -28,7 +28,8 @@ const ApiPasteResponseSchema = z.object({
   id: z.string().min(1),
   data: z.string(),
   language: z
-    .union([z.string(), z.null(), z.undefined()])
+    .string()
+    .nullish()
     .transform((val) => val || "plaintext"),
   created_at: z
     .union([
