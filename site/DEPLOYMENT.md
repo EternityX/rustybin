@@ -38,7 +38,9 @@ Replace `https://api.your-backend-domain.com` with your actual backend URL.
 When setting up your Pages project, add the following environment variables:
 
 - `VITE_API_URL`: Your backend API URL
-- `NODE_VERSION`: 18
+- `NODE_VERSION`: 22.23.4
+
+The site needs Node 22.12 or newer. Cloudflare keeps separate variables for the Production and Preview environments, so set these in both; pull request builds use Preview.
 
 ## Deployment Methods
 
@@ -53,7 +55,7 @@ When setting up your Pages project, add the following environment variables:
    - Build command: `cd site && npm install && npm run build`
    - Build output directory: `site/dist`
    - Environment variables:
-     - `NODE_VERSION`: 18
+     - `NODE_VERSION`: 22.23.4
      - `VITE_API_URL`: Your backend URL
 6. Click "Save and Deploy"
 
